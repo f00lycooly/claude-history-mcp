@@ -244,7 +244,7 @@ export function topUp(db, budgetMs = CONFIG.topUpBudgetMs) {
                 break;
             try {
                 const result = withBusyTimeout(db, remaining, () => indexFile(db, file, { deadline, batchBytes: 1 << 20 }));
-                if (result.complete && result.status !== "raced")
+                if (result.complete && result.status !== "raced" && result.status !== "deferred")
                     indexed++;
             }
             catch (error) {

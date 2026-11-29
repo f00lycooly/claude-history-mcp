@@ -292,7 +292,7 @@ export function topUp(db: DB, budgetMs = CONFIG.topUpBudgetMs): TopUpResult {
       if (remaining <= 0) break;
       try {
         const result = withBusyTimeout(db, remaining, () => indexFile(db, file, { deadline, batchBytes: 1 << 20 }));
-        if (result.complete && result.status !== "raced") indexed++;
+        if (result.complete && result.status !== "raced" && result.status !== "deferred") indexed++;
       } catch (error) {
         if (isBusyError(error)) break; // a sweep holds the write lock: leave the rest to it
         throw error;

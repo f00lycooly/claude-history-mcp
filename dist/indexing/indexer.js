@@ -29,6 +29,7 @@ import { extractContent, isLocalCommandEcho, truncate } from "../parsers/content
 import { formatOf } from "../formats/registry.js";
 import { claudeProjectDir, UNKNOWN_PROJECT } from "../utils/path-encoder.js";
 import { lineKey } from "./line-keys.js";
+import { covers, measureFile, storedCoverage } from "./never-shrink.js";
 import { readLines } from "./line-reader.js";
 import { parseLine } from "./line-parse.js";
 const HEAD_BYTES = 4096;
@@ -352,6 +353,8 @@ function ensureSession(db, s, file) {
     }).immediate();
     return s.session.get(file.sessionId);
 }
+/** Files found to hold less than the archived session they would replace, and their size then. */
+const deferredAt = new Map();
 /** Paths already reported as skipped, so a sweep logs each once per process. */
 const loggedClaimed = new Set();
 export function indexFile(db, file, options = {}) {
@@ -382,9 +385,21 @@ export function indexFile(db, file, options = {}) {
         const keyed = format.uuidLines === true;
         const replaced = row !== undefined &&
             (row.ino !== file.ino || file.size < row.offset || !headMatches(fd, row.head));
-        // A session imported from the old index whose transcript reappears: start it over.
-        const legacyLeftover = row === undefined && session.legacy === 1;
-        if (replaced || legacyLeftover) {
+        // An archived session (imported from the old index, or carried by a rebuild) whose transcript
+        // reappears: the file takes it over only when it covers what is stored, then the session starts
+        // over from the file. A file that holds less is deferred and the stored rows stay; an
+        // unchanged deferred file is not measured again.
+        const takeover = row === undefined && session.legacy !== 0;
+        if (takeover) {
+            if (deferredAt.get(file.path) === file.size)
+                return { ...result, status: "deferred" };
+            if (!covers(storedCoverage(db, session.sid), measureFile(fd, file))) {
+                deferredAt.set(file.path, file.size);
+                return { ...result, status: "deferred" };
+            }
+            deferredAt.delete(file.path);
+        }
+        if (replaced || takeover) {
             const expected = row?.offset;
             const ok = db.transaction(() => {
                 const current = s.file.get(file.path);

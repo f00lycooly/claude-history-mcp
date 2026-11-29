@@ -1,0 +1,96 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { statSync } from 'fs';
+import { scopeOf } from '../../src/db/schema.js';
+import type { DB } from '../../src/db/database.js';
+import { indexFile } from '../../src/indexing/indexer.js';
+import { assistantText, createCorpus, rolloutMessage, rolloutMeta, userLine, type Corpus } from '../helpers/corpus.js';
+
+const UUID = '44444444-4444-4444-8444-444444444444';
+const CLAUDE_ID = '55555555-5555-4555-8555-555555555555';
+const END = Date.parse('2026-10-01T09:00:10Z');
+
+/** Inserts a session the way the legacy import does: one row per chunk, legacy = 1. */
+function insertLegacy(db: DB, id: string, rows: number, endTime: number): void {
+  const sid = Number(
+    db.prepare(
+      `INSERT INTO sessions(id, project, source, is_subagent, first_prompt, start_time, end_time, message_count, legacy)
+       VALUES (?, 'proj', ?, 0, 'old prompt', ?, ?, ?, 1)`,
+    ).run(id, id.startsWith('codex-') ? 'codex' : 'claude', endTime - 1000, endTime, rows).lastInsertRowid,
+  );
+  for (let seq = 0; seq < rows; seq++) {
+    const role = seq % 2 === 0 ? 'user' : 'assistant';
+    const mid = db.prepare('INSERT INTO messages(session_sid, seq, role, ts, tools) VALUES (?, ?, ?, ?, ?)')
+      .run(sid, seq, role, endTime - 1000 + seq, '').lastInsertRowid;
+    db.prepare('INSERT INTO message_text(id, prose, scope) VALUES (?, ?, ?)').run(mid, `legacy row ${seq}`, scopeOf(sid, role));
+  }
+}
+
+const sessionState = (db: DB, id: string) =>
+  db.prepare('SELECT s.legacy AS legacy, (SELECT count(*) FROM messages m WHERE m.session_sid = s.sid) AS n FROM sessions s WHERE s.id = ?')
+    .get(id) as { legacy: number; n: number };
+
+describe('a reappearing transcript and a legacy session', () => {
+  let corpus: Corpus;
+  let db: DB;
+  beforeEach(() => { corpus = createCorpus(); db = corpus.open(); });
+  afterEach(() => corpus.cleanup());
+
+  it('does not erase a legacy session when the rollout holds only its header', () => {
+    insertLegacy(db, `codex-${UUID}`, 3, END);
+    const path = corpus.write(corpus.rolloutPath('2026-10-01', UUID), [rolloutMeta(UUID)]);
+
+    const result = indexFile(db, corpus.file(path));
+
+    expect(result.status).toBe('deferred');
+    expect(result.reset).toBe(false);
+    expect(sessionState(db, `codex-${UUID}`)).toEqual({ legacy: 1, n: 3 });
+  });
+
+  it('replaces a legacy session with a rollout that reaches its end', () => {
+    insertLegacy(db, `codex-${UUID}`, 3, END);
+    const path = corpus.write(corpus.rolloutPath('2026-10-01', UUID), [
+      rolloutMeta(UUID),
+      rolloutMessage('user', 'first', { timestamp: '2026-10-01T09:00:05Z' }),
+      rolloutMessage('assistant', 'last', { timestamp: '2026-10-01T09:00:10Z' }),
+    ]);
+
+    const result = indexFile(db, corpus.file(path));
+
+    expect(result.status).toBe('indexed');
+    expect(result.reset).toBe(true);
+    expect(sessionState(db, `codex-${UUID}`)).toEqual({ legacy: 0, n: 2 });
+  });
+
+  it('replaces a legacy session with a reappearing full Claude transcript', () => {
+    insertLegacy(db, CLAUDE_ID, 5, END);
+    const path = corpus.write(corpus.sessionPath('-work-app', CLAUDE_ID), [
+      userLine('hello', { sessionId: CLAUDE_ID, timestamp: '2026-10-01T09:00:05Z' }),
+      assistantText('hi there', { sessionId: CLAUDE_ID, timestamp: '2026-10-01T09:00:10Z' }),
+    ]);
+
+    const result = indexFile(db, corpus.file(path));
+
+    expect(result.status).toBe('indexed');
+    expect(result.reset).toBe(true);
+    expect(sessionState(db, CLAUDE_ID).legacy).toBe(0);
+  });
+
+  it('does not measure an unchanged deferred file again, and does once it changes', () => {
+    insertLegacy(db, `codex-${UUID}`, 3, END);
+    const lines = (ts: string) => [rolloutMeta(UUID), rolloutMessage('user', 'x', { timestamp: ts })];
+    const path = corpus.write(corpus.rolloutPath('2026-10-01', UUID), lines('2026-10-01T09:00:01Z'));
+    expect(indexFile(db, corpus.file(path)).status).toBe('deferred');
+    const size = statSync(path).size;
+
+    // Same size, but content that would now cover the session: only a fresh measurement could see it.
+    corpus.write(path, lines('2026-10-01T09:00:11Z'));
+    expect(statSync(path).size).toBe(size);
+    expect(indexFile(db, corpus.file(path)).status).toBe('deferred');
+
+    // A different size is measured again; the file now covers the session.
+    corpus.append(path, [rolloutMessage('assistant', 'y', { timestamp: '2026-10-01T09:00:12Z' })]);
+    const result = indexFile(db, corpus.file(path));
+    expect(result.status).toBe('indexed');
+    expect(result.reset).toBe(true);
+  });
+});

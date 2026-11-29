@@ -31,7 +31,8 @@ export interface IndexFileOptions {
     /** Test hook: runs after a batch is parsed, before its transaction starts. */
     beforeCommit?: () => void;
 }
-export type IndexStatus = "unchanged" | "indexed" | "raced" | "missing";
+/** "deferred": the file holds less than the session it would replace, so nothing was written. */
+export type IndexStatus = "unchanged" | "indexed" | "raced" | "missing" | "deferred";
 export interface IndexFileResult {
     status: IndexStatus;
     /** True when the file was indexed again from zero (shrank or was replaced). */
