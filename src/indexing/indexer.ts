@@ -20,6 +20,12 @@
  * Claude Code copies a session's history into a forked session's file, and the same session
  * file can be found under two spellings of one project path. The copies are skipped, so a
  * search finds the text once, in the session that had it first.
+ *
+ * A session never shrinks because a newly found file has less in it. An archived session
+ * (legacy 1 or 2) or one whose claiming file is gone is taken over only by a file that covers
+ * it (never-shrink.ts): the file reaches the session's end time and, unless legacy 1, holds at
+ * least as many messages. Any other file is deferred (meta record `deferred:<path>`), counted
+ * in the sweep stats and not reported as behind. A claim is checked again inside the commit.
  */
 
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "fs";
