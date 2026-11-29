@@ -45,10 +45,10 @@ export function measureFile(fd, file) {
         count++;
     return { count, endTime: builder.update.maxTs };
 }
-/** The stored session's row count, end time and legacy flag. */
-export function storedCoverage(db, sid) {
-    const n = db.prepare("SELECT count(*) AS n FROM messages WHERE session_sid = ?").get(sid).n;
-    const s = db.prepare("SELECT end_time, legacy FROM sessions WHERE sid = ?").get(sid);
+/** The stored session's row count, end time and legacy flag; `schema` names an attached database. */
+export function storedCoverage(db, sid, schema = "main") {
+    const n = db.prepare(`SELECT count(*) AS n FROM ${schema}.messages WHERE session_sid = ?`).get(sid).n;
+    const s = db.prepare(`SELECT end_time, legacy FROM ${schema}.sessions WHERE sid = ?`).get(sid);
     return { count: n, endTime: s?.end_time ?? null, legacy: s?.legacy ?? 0 };
 }
 //# sourceMappingURL=never-shrink.js.map

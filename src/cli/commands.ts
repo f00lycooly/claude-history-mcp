@@ -127,7 +127,7 @@ function runStatus(args: ParsedArgs): number {
   try {
     const counts = db
       .prepare(
-        `SELECT count(*) AS sessions, sum(source = 'codex') AS codex, sum(is_subagent) AS subagents, sum(legacy) AS legacy
+        `SELECT count(*) AS sessions, sum(source = 'codex') AS codex, sum(is_subagent) AS subagents, sum(legacy > 0) AS legacy
          FROM sessions`
       )
       .get() as { sessions: number; codex: number | null; subagents: number | null; legacy: number | null };

@@ -80,7 +80,7 @@ export function readSession(db: DB, args: ReadSessionArgs): string {
   const onDisk = files.some((f) => existsSync(f.path));
   const tags = [session.source];
   if (session.is_subagent) tags.push(`subagent of ${session.parent_session ?? "unknown"}`);
-  if (session.legacy) tags.push("archived from the old index (chunks, not messages)");
+  if (session.legacy === 1) tags.push("archived from the old index (chunks, not messages)");
   tags.push(onDisk ? "transcript on disk" : "transcript deleted, kept in the database");
 
   const lines = [

@@ -119,7 +119,7 @@ function runStatus(args) {
     }
     try {
         const counts = db
-            .prepare(`SELECT count(*) AS sessions, sum(source = 'codex') AS codex, sum(is_subagent) AS subagents, sum(legacy) AS legacy
+            .prepare(`SELECT count(*) AS sessions, sum(source = 'codex') AS codex, sum(is_subagent) AS subagents, sum(legacy > 0) AS legacy
          FROM sessions`)
             .get();
         // Per source, leaving out Codex and pi sessions with no messages (Codex guardian-review threads); every Claude

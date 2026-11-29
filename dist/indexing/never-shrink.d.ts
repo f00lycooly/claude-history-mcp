@@ -23,6 +23,6 @@ export interface StoredCoverage extends Coverage {
 export declare function covers(stored: StoredCoverage, candidate: Coverage): boolean;
 /** Counts the rows a file would produce from offset 0 and finds the latest row time. */
 export declare function measureFile(fd: number, file: TranscriptFile): Coverage;
-/** The stored session's row count, end time and legacy flag. */
-export declare function storedCoverage(db: DB, sid: number): StoredCoverage;
+/** The stored session's row count, end time and legacy flag; `schema` names an attached database. */
+export declare function storedCoverage(db: DB, sid: number, schema?: string): StoredCoverage;
 //# sourceMappingURL=never-shrink.d.ts.map

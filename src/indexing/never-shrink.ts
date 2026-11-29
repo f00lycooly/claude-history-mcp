@@ -59,10 +59,10 @@ export function measureFile(fd: number, file: TranscriptFile): Coverage {
   return { count, endTime: builder.update.maxTs };
 }
 
-/** The stored session's row count, end time and legacy flag. */
-export function storedCoverage(db: DB, sid: number): StoredCoverage {
-  const n = (db.prepare("SELECT count(*) AS n FROM messages WHERE session_sid = ?").get(sid) as { n: number }).n;
-  const s = db.prepare("SELECT end_time, legacy FROM sessions WHERE sid = ?").get(sid) as
+/** The stored session's row count, end time and legacy flag; `schema` names an attached database. */
+export function storedCoverage(db: DB, sid: number, schema = "main"): StoredCoverage {
+  const n = (db.prepare(`SELECT count(*) AS n FROM ${schema}.messages WHERE session_sid = ?`).get(sid) as { n: number }).n;
+  const s = db.prepare(`SELECT end_time, legacy FROM ${schema}.sessions WHERE sid = ?`).get(sid) as
     { end_time: number | null; legacy: number } | undefined;
   return { count: n, endTime: s?.end_time ?? null, legacy: s?.legacy ?? 0 };
 }

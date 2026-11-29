@@ -27,7 +27,7 @@ CREATE TABLE sessions (
   start_time     INTEGER,                   -- ms since epoch
   end_time       INTEGER,
   message_count  INTEGER NOT NULL DEFAULT 0,
-  legacy         INTEGER NOT NULL DEFAULT 0 -- 1: imported from the pre-SQLite index
+  legacy         INTEGER NOT NULL DEFAULT 0 -- 1: imported from the pre-SQLite index; 2: carried by rebuild from a file that is gone
 );
 CREATE INDEX sessions_project_end ON sessions(project, end_time);
 CREATE INDEX sessions_end ON sessions(end_time);
