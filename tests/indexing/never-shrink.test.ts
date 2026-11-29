@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { closeSync, openSync } from 'fs';
 import { covers, measureFile, storedCoverage } from '../../src/indexing/never-shrink.js';
 import { indexFile } from '../../src/indexing/indexer.js';
-import { assistantText, createCorpus, rolloutMessage, rolloutMeta, toolResult, toolUse, type Corpus } from '../helpers/corpus.js';
+import {
+  assistantText, codexLine, createCorpus, rolloutCall, rolloutMessage, rolloutMeta, rolloutOutput, toolResult, toolUse, type Corpus,
+} from '../helpers/corpus.js';
 
 describe('covers', () => {
   it('accepts a candidate equal to the stored session', () => {
@@ -97,5 +99,51 @@ describe('measureFile and storedCoverage', () => {
     expect(measured.endTime).toBe(stored.endTime);
     expect(measured.count).toBe(stored.count);
     expect(covers(stored, measured)).toBe(true);
+  });
+});
+
+describe('one conversation as a Codex feed and as a rollout', () => {
+  let corpus: Corpus;
+  beforeEach(() => { corpus = createCorpus(); });
+  afterEach(() => corpus.cleanup());
+
+  // Current behaviour, recorded: the feed keeps the assistant's text and its tool call as two rows,
+  // the rollout merges them into one, so a complete rollout does not cover a feed copy of the
+  // same conversation and is deferred.
+  it('counts one row fewer in the rollout than in the feed when a turn has text and a tool call', () => {
+    const FEED = '88888888-8888-4888-8888-888888888888';
+    const ROLL = '99999999-9999-4999-8999-999999999999';
+    const ts = (s: number) => `2026-10-01T09:00:${String(s).padStart(2, '0')}Z`;
+    const feedId = `codex-${FEED}`;
+    const feed = corpus.write(corpus.codexPath('-work-app', feedId), [
+      codexLine('user', 'run the tests', { sessionId: feedId, timestamp: ts(1) }),
+      codexLine('assistant', 'running them', { sessionId: feedId, timestamp: ts(2) }),
+      { ...toolUse('shell', { command: ['npm', 'test'] }, { sessionId: feedId, timestamp: ts(3), toolUseId: 'c1' }), source_provider: 'codex' },
+      { ...toolResult('42 passed', { sessionId: feedId, timestamp: ts(4), toolUseId: 'c1' }), source_provider: 'codex' },
+      codexLine('assistant', 'all green', { sessionId: feedId, timestamp: ts(5) }),
+      codexLine('user', 'thanks', { sessionId: feedId, timestamp: ts(6) }),
+    ]);
+    const roll = corpus.write(corpus.rolloutPath('2026-10-01', ROLL), [
+      rolloutMeta(ROLL, { timestamp: ts(0) }),
+      rolloutMessage('user', 'run the tests', { timestamp: ts(1) }),
+      rolloutMessage('assistant', 'running them', { timestamp: ts(2) }),
+      rolloutCall('shell', { command: ['npm', 'test'] }, 'c1', { timestamp: ts(3) }),
+      rolloutOutput('c1', '42 passed', { timestamp: ts(4) }),
+      rolloutMessage('assistant', 'all green', { timestamp: ts(5) }),
+      rolloutMessage('user', 'thanks', { timestamp: ts(6) }),
+    ]);
+    const db = corpus.open();
+    indexFile(db, corpus.file(feed));
+    indexFile(db, corpus.file(roll));
+    const sid = (id: string) => (db.prepare('SELECT sid FROM sessions WHERE id = ?').get(id) as { sid: number }).sid;
+    const f = storedCoverage(db, sid(feedId));
+    const r = storedCoverage(db, sid(`codex-${ROLL}`));
+    const fd = openSync(roll, 'r');
+    const m = measureFile(fd, corpus.file(roll));
+    closeSync(fd);
+    expect(f).toEqual({ count: 5, endTime: Date.parse(ts(6)), legacy: 0 });
+    expect(r).toEqual({ count: 4, endTime: Date.parse(ts(6)), legacy: 0 });
+    expect(m).toEqual({ count: 4, endTime: Date.parse(ts(6)) });
+    expect(covers({ ...f, legacy: 2 }, m)).toBe(false);
   });
 });
