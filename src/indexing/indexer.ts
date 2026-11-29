@@ -22,10 +22,13 @@
  * search finds the text once, in the session that had it first.
  *
  * A session never shrinks because a newly found file has less in it. An archived session
- * (legacy 1 or 2) or one whose claiming file is gone is taken over only by a file that covers
- * it (never-shrink.ts): the file reaches the session's end time and, unless legacy 1, holds at
- * least as many messages. Any other file is deferred (meta record `deferred:<path>`), counted
- * in the sweep stats and not reported as behind. A claim is checked again inside the commit.
+ * (legacy 1 or 2, or one with messages and no files row, as an earlier rebuild carried it) or
+ * one whose claiming file is gone is taken over only by a file that covers it (never-shrink.ts):
+ * the file reaches the session's end time and, unless legacy 1, holds at least as many messages.
+ * Any other file is deferred (meta record `deferred:<path>`), counted in the sweep stats and not
+ * reported as behind. A claim is checked again inside the commit. A takeover reads the whole
+ * file, so it runs only without a deadline (a sweep); under a deadline (a top-up before a
+ * search) such a file is left as it is and reported as not complete.
  */
 
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "fs";
@@ -48,7 +51,11 @@ const DEFAULT_BATCH_BYTES = 4 << 20;
 export type Role = "user" | "assistant" | "tool";
 
 export interface IndexFileOptions {
-  /** Stop after the batch in progress once Date.now() passes this. */
+  /**
+   * Stop after the batch in progress once Date.now() passes this. With a deadline, a file that
+   * would take over an archived session or a released claim is not measured or written; it is
+   * returned with complete = false and left for a sweep.
+   */
   deadline?: number;
   batchBytes?: number;
   /** Test hook: runs after a batch is parsed, before its transaction starts. */
@@ -66,7 +73,7 @@ export interface IndexFileResult {
   reset: boolean;
   messagesAdded: number;
   bytesRead: number;
-  /** False when a deadline stopped indexing before the end of the file. */
+  /** False when a deadline stopped indexing before the end of the file, or left a takeover for a sweep. */
   complete: boolean;
   /** Claude lines skipped as already indexed (see indexing/line-keys.ts). */
   duplicates: DuplicateLines;
@@ -360,6 +367,10 @@ function prepare(db: DB) {
       `SELECT f.path FROM files f JOIN sessions s ON s.sid = f.session_sid WHERE s.id = ? AND f.path <> ?`
     ).pluck(),
     session: db.prepare("SELECT sid, legacy, first_prompt, cwd, project, index_rev, context_copied FROM sessions WHERE id = ?"),
+    legacy: db.prepare("SELECT legacy FROM sessions WHERE sid = ?").pluck(),
+    fileless: db.prepare(
+      `SELECT EXISTS (SELECT 1 FROM messages WHERE session_sid = @sid) AND NOT EXISTS (SELECT 1 FROM files WHERE session_sid = @sid)`
+    ).pluck(),
     rev: db.prepare("SELECT index_rev FROM sessions WHERE sid = ?").pluck(),
     uuidOwner: db.prepare("SELECT session_sid FROM line_uuids WHERE uuid = ?").pluck(),
     insertUuid: db.prepare("INSERT INTO line_uuids(uuid, session_sid) VALUES (?, ?) ON CONFLICT(uuid) DO NOTHING"),
@@ -468,6 +479,14 @@ function claimReleased(s: Statements, file: TranscriptFile): boolean {
   return others.length > 0 && !others.some((p) => existsSync(p));
 }
 
+/**
+ * True when the session holds rows no transcript feeds: legacy 1 or 2, or messages with no files
+ * row (a session an earlier rebuild carried with legacy 0). A session with no messages never is.
+ */
+function isArchived(s: Statements, sid: number, legacy: number): boolean {
+  return legacy !== 0 || s.fileless.get({ sid }) === 1;
+}
+
 const deferredKey = (file: TranscriptFile): string => `deferred:${file.path}`;
 
 /**
@@ -489,7 +508,7 @@ export function isDeferred(db: DB, file: TranscriptFile): boolean {
   if (s.file.get(file.path)) return false;
   const session = s.session.get(file.sessionId) as SessionInfo | undefined;
   if (!session) return false;
-  if (session.legacy !== 0) return true;
+  if (isArchived(s, session.sid, session.legacy)) return true;
   return formatOf(file.format).firstFileWins === true && claimReleased(s, file);
 }
 
@@ -551,11 +570,13 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
     // over from the file. A file that holds less is deferred and the stored rows stay; an
     // unchanged deferred file is not measured again.
     // A feed or rollout file whose session was claimed by a file that is gone takes over the same way.
-    const archived = row === undefined && session.legacy !== 0;
+    // A takeover reads the whole file, so under a deadline (a top-up) it is left for a sweep.
+    const archived = row === undefined && isArchived(s, session.sid, session.legacy);
     const released = row === undefined && format.firstFileWins === true && claimReleased(s, file);
     const takeover = archived || released;
     if (takeover) {
       if (isDeferred(db, file)) return { ...result, status: "deferred" };
+      if (options.deadline !== undefined) return { ...result, complete: false };
       if (!covers(storedCoverage(db, session.sid), measureFile(fd, file))) {
         setMeta(db, deferredKey(file), JSON.stringify({ size: file.size, mtime: file.mtimeMs, ino: file.ino }));
         return { ...result, status: "deferred" };
@@ -567,7 +588,7 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
         const current = s.file.get(file.path) as FileRow | undefined;
         if (current?.offset !== expected) return false;
         // Another file may have taken the archived session over since it was measured.
-        if (archived && (db.prepare("SELECT legacy FROM sessions WHERE sid = ?").pluck().get(session.sid) as number) === 0) return false;
+        if (archived && !isArchived(s, session.sid, s.legacy.get(session.sid) as number)) return false;
         // Another file of the session became live since the claim was found released.
         if (released && liveClaimer(s, file)) return false;
         db.prepare("DELETE FROM meta WHERE key = ?").run(deferredKey(file));

@@ -131,8 +131,34 @@ describe('a reappearing transcript and a legacy session', () => {
     corpus.write(corpus.rolloutPath('2026-10-01', UUID), [rolloutMeta(UUID)]);
 
     expect(topUp(db, 1000)).toMatchObject({ indexed: 0, behind: 1 });
+    expect(sweep(db)).toMatchObject({ deferred: 1 });
     expect(topUp(db, 1000)).toMatchObject({ indexed: 0, behind: 0 });
     expect(changedTranscripts(db).changed).toHaveLength(0);
+  });
+
+  it('leaves a takeover to a sweep: a top-up measures and writes nothing', () => {
+    insertLegacy(db, `codex-${UUID}`, 3, END);
+    const covering = corpus.write(corpus.rolloutPath('2026-10-01', UUID), [
+      rolloutMeta(UUID),
+      rolloutMessage('user', 'one', { timestamp: '2026-10-01T09:00:05Z' }),
+      rolloutMessage('assistant', 'two', { timestamp: '2026-10-01T09:00:08Z' }),
+      rolloutMessage('user', 'three', { timestamp: '2026-10-01T09:00:10Z' }),
+    ]);
+    const other = '66666666-6666-4666-8666-666666666666';
+    insertLegacy(db, `codex-${other}`, 3, END);
+    corpus.write(corpus.rolloutPath('2026-10-01', other), [rolloutMeta(other)]);
+
+    expect(topUp(db, 60_000)).toMatchObject({ indexed: 0, behind: 2 });
+    expect(topUp(db, 60_000)).toMatchObject({ indexed: 0, behind: 2 });
+    expect(sessionState(db, `codex-${UUID}`)).toEqual({ legacy: 1, n: 3 });
+    expect(sessionState(db, `codex-${other}`)).toEqual({ legacy: 1, n: 3 });
+    expect(deferredRow(db)).toHaveLength(0);
+    expect(indexFile(db, corpus.file(covering), { deadline: Date.now() + 60_000 })).toMatchObject({ status: 'unchanged', complete: false });
+
+    expect(sweep(db)).toMatchObject({ indexed: 1, reset: 1, deferred: 1 });
+    expect(sessionState(db, `codex-${UUID}`)).toEqual({ legacy: 0, n: 3 });
+    expect(sessionState(db, `codex-${other}`)).toEqual({ legacy: 1, n: 3 });
+    expect(topUp(db, 60_000)).toMatchObject({ indexed: 0, behind: 0 });
   });
 
   it('stops reporting a file as deferred once another file has taken the archived session over', () => {

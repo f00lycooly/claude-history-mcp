@@ -22,16 +22,23 @@
  * search finds the text once, in the session that had it first.
  *
  * A session never shrinks because a newly found file has less in it. An archived session
- * (legacy 1 or 2) or one whose claiming file is gone is taken over only by a file that covers
- * it (never-shrink.ts): the file reaches the session's end time and, unless legacy 1, holds at
- * least as many messages. Any other file is deferred (meta record `deferred:<path>`), counted
- * in the sweep stats and not reported as behind. A claim is checked again inside the commit.
+ * (legacy 1 or 2, or one with messages and no files row, as an earlier rebuild carried it) or
+ * one whose claiming file is gone is taken over only by a file that covers it (never-shrink.ts):
+ * the file reaches the session's end time and, unless legacy 1, holds at least as many messages.
+ * Any other file is deferred (meta record `deferred:<path>`), counted in the sweep stats and not
+ * reported as behind. A claim is checked again inside the commit. A takeover reads the whole
+ * file, so it runs only without a deadline (a sweep); under a deadline (a top-up before a
+ * search) such a file is left as it is and reported as not complete.
  */
 import { type DB } from "../db/database.js";
 import type { TranscriptFile } from "../parsers/transcript-files.js";
 export type Role = "user" | "assistant" | "tool";
 export interface IndexFileOptions {
-    /** Stop after the batch in progress once Date.now() passes this. */
+    /**
+     * Stop after the batch in progress once Date.now() passes this. With a deadline, a file that
+     * would take over an archived session or a released claim is not measured or written; it is
+     * returned with complete = false and left for a sweep.
+     */
     deadline?: number;
     batchBytes?: number;
     /** Test hook: runs after a batch is parsed, before its transaction starts. */
@@ -47,7 +54,7 @@ export interface IndexFileResult {
     reset: boolean;
     messagesAdded: number;
     bytesRead: number;
-    /** False when a deadline stopped indexing before the end of the file. */
+    /** False when a deadline stopped indexing before the end of the file, or left a takeover for a sweep. */
     complete: boolean;
     /** Claude lines skipped as already indexed (see indexing/line-keys.ts). */
     duplicates: DuplicateLines;

@@ -5,7 +5,8 @@ import type { DB } from '../../src/db/database.js';
 import { runCommand } from '../../src/cli/commands.js';
 import { indexFile } from '../../src/indexing/indexer.js';
 import { rebuild } from '../../src/indexing/rebuild.js';
-import { createCorpus, rolloutMessage, rolloutMeta, type Corpus } from '../helpers/corpus.js';
+import { sweep } from '../../src/indexing/sweep.js';
+import { assistantText, createCorpus, rolloutMessage, rolloutMeta, userLine, type Corpus } from '../helpers/corpus.js';
 
 const U = '77777777-7777-4777-8777-777777777777';
 const SESSION = `codex-${U}`;
@@ -102,5 +103,89 @@ describe('rebuild with a session whose fresh copy has less', () => {
     expect(stats.replacedSessions).toBe(1);
     expect(session().legacy).toBe(1);
     expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
+  });
+
+  it('carries a session whose transcript is gone as legacy 2 and keeps it over two rebuilds', async () => {
+    const first = await rebuild(livePath);
+    expect(first.carriedSessions).toBe(1);
+    expect(session().legacy).toBe(2);
+
+    await rebuild(livePath);
+
+    expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
+    expect(session().legacy).toBe(2);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    expect(await runCommand('status', ['--json'])).toBe(0);
+    expect(JSON.parse(String(log.mock.calls[0][0])).archivedSessions).toBe(1);
+  });
+
+  it('keeps a carried feed when a header-only rollout appears and a second rebuild runs', async () => {
+    await rebuild(livePath);
+    const rollout = corpus.write(corpus.rolloutPath(DATE, U), [rolloutMeta(U)]);
+
+    expect(indexFile(db, corpus.file(rollout)).status).toBe('deferred');
+    expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
+
+    await rebuild(livePath);
+
+    expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
+  });
+
+  it('treats a session with messages and no files row as archived (a database carried before legacy 2)', async () => {
+    await rebuild(livePath);
+    // What an earlier rebuild left: the carried copy kept legacy 0.
+    db.prepare('UPDATE sessions SET legacy = 0').run();
+    const rollout = corpus.write(corpus.rolloutPath(DATE, U), [rolloutMeta(U)]);
+
+    expect(indexFile(db, corpus.file(rollout)).status).toBe('deferred');
+    expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
+
+    const stats = await rebuild(livePath);
+
+    expect(stats.replacedSessions).toBe(1);
+    expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
+  });
+});
+
+describe('rebuild with a Claude session whose transcript is gone', () => {
+  const C = '55555555-5555-4555-8555-555555555555';
+  let corpus: Corpus;
+  let db: DB;
+  let livePath: string;
+  beforeEach(() => {
+    corpus = createCorpus();
+    livePath = join(corpus.dataDir, 'history.db');
+    db = corpus.open();
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    corpus.cleanup();
+  });
+
+  const prose = () =>
+    (db.prepare(
+      `SELECT t.prose AS prose FROM messages m JOIN message_text t ON t.id = m.id JOIN sessions s ON s.sid = m.session_sid
+       WHERE s.id = ? ORDER BY m.seq`,
+    ).all(C) as { prose: string }[]).map((r) => r.prose);
+
+  it('does not add or lose rows when a shorter same-id file appears after a rebuild carried it', async () => {
+    const path = corpus.write(corpus.sessionPath('-work-app', C), [
+      userLine('one', { sessionId: C, timestamp: '2026-10-01T09:00:05Z' }),
+      assistantText('two', { sessionId: C, timestamp: '2026-10-01T09:00:10Z' }),
+      userLine('three', { sessionId: C, timestamp: '2026-10-01T09:00:15Z' }),
+      assistantText('four', { sessionId: C, timestamp: '2026-10-01T09:00:20Z' }),
+    ]);
+    sweep(db);
+    rmSync(path);
+    await rebuild(livePath);
+
+    corpus.write(corpus.sessionPath('-work-app', C), [userLine('one', { sessionId: C, timestamp: '2026-10-01T09:00:05Z' })]);
+    expect(sweep(db)).toMatchObject({ deferred: 1, indexed: 0 });
+    expect(prose()).toEqual(['one', 'two', 'three', 'four']);
+
+    await rebuild(livePath);
+
+    expect(prose()).toEqual(['one', 'two', 'three', 'four']);
   });
 });

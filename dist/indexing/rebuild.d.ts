@@ -1,6 +1,7 @@
 /**
  * Build a fresh database from the transcripts beside the live one, carry over every
- * session the transcripts no longer have (the archive), then swap it in. An archived copy is
+ * session the transcripts no longer have (the archive, with legacy = 2, or 1 when imported
+ * from the old index), then swap it in. An archived copy is
  * also kept when the fresh index has less of a session (fewer rows, or an earlier end) and a
  * transcript file of it was not read by the fresh sweep: the fresh copy is dropped and the old one carried with
  * legacy = 2, so it is never shrunk.

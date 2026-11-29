@@ -22,10 +22,13 @@
  * search finds the text once, in the session that had it first.
  *
  * A session never shrinks because a newly found file has less in it. An archived session
- * (legacy 1 or 2) or one whose claiming file is gone is taken over only by a file that covers
- * it (never-shrink.ts): the file reaches the session's end time and, unless legacy 1, holds at
- * least as many messages. Any other file is deferred (meta record `deferred:<path>`), counted
- * in the sweep stats and not reported as behind. A claim is checked again inside the commit.
+ * (legacy 1 or 2, or one with messages and no files row, as an earlier rebuild carried it) or
+ * one whose claiming file is gone is taken over only by a file that covers it (never-shrink.ts):
+ * the file reaches the session's end time and, unless legacy 1, holds at least as many messages.
+ * Any other file is deferred (meta record `deferred:<path>`), counted in the sweep stats and not
+ * reported as behind. A claim is checked again inside the commit. A takeover reads the whole
+ * file, so it runs only without a deadline (a sweep); under a deadline (a top-up before a
+ * search) such a file is left as it is and reported as not complete.
  */
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "fs";
 import { createHash } from "crypto";
@@ -275,6 +278,8 @@ function prepare(db) {
         file: db.prepare("SELECT * FROM files WHERE path = ?"),
         otherFiles: db.prepare(`SELECT f.path FROM files f JOIN sessions s ON s.sid = f.session_sid WHERE s.id = ? AND f.path <> ?`).pluck(),
         session: db.prepare("SELECT sid, legacy, first_prompt, cwd, project, index_rev, context_copied FROM sessions WHERE id = ?"),
+        legacy: db.prepare("SELECT legacy FROM sessions WHERE sid = ?").pluck(),
+        fileless: db.prepare(`SELECT EXISTS (SELECT 1 FROM messages WHERE session_sid = @sid) AND NOT EXISTS (SELECT 1 FROM files WHERE session_sid = @sid)`).pluck(),
         rev: db.prepare("SELECT index_rev FROM sessions WHERE sid = ?").pluck(),
         uuidOwner: db.prepare("SELECT session_sid FROM line_uuids WHERE uuid = ?").pluck(),
         insertUuid: db.prepare("INSERT INTO line_uuids(uuid, session_sid) VALUES (?, ?) ON CONFLICT(uuid) DO NOTHING"),
@@ -356,6 +361,13 @@ function claimReleased(s, file) {
     const others = otherPaths(s, file);
     return others.length > 0 && !others.some((p) => existsSync(p));
 }
+/**
+ * True when the session holds rows no transcript feeds: legacy 1 or 2, or messages with no files
+ * row (a session an earlier rebuild carried with legacy 0). A session with no messages never is.
+ */
+function isArchived(s, sid, legacy) {
+    return legacy !== 0 || s.fileless.get({ sid }) === 1;
+}
 const deferredKey = (file) => `deferred:${file.path}`;
 /**
  * True when the file was found to hold less than the session it would replace, has not changed
@@ -381,7 +393,7 @@ export function isDeferred(db, file) {
     const session = s.session.get(file.sessionId);
     if (!session)
         return false;
-    if (session.legacy !== 0)
+    if (isArchived(s, session.sid, session.legacy))
         return true;
     return formatOf(file.format).firstFileWins === true && claimReleased(s, file);
 }
@@ -437,12 +449,15 @@ export function indexFile(db, file, options = {}) {
         // over from the file. A file that holds less is deferred and the stored rows stay; an
         // unchanged deferred file is not measured again.
         // A feed or rollout file whose session was claimed by a file that is gone takes over the same way.
-        const archived = row === undefined && session.legacy !== 0;
+        // A takeover reads the whole file, so under a deadline (a top-up) it is left for a sweep.
+        const archived = row === undefined && isArchived(s, session.sid, session.legacy);
         const released = row === undefined && format.firstFileWins === true && claimReleased(s, file);
         const takeover = archived || released;
         if (takeover) {
             if (isDeferred(db, file))
                 return { ...result, status: "deferred" };
+            if (options.deadline !== undefined)
+                return { ...result, complete: false };
             if (!covers(storedCoverage(db, session.sid), measureFile(fd, file))) {
                 setMeta(db, deferredKey(file), JSON.stringify({ size: file.size, mtime: file.mtimeMs, ino: file.ino }));
                 return { ...result, status: "deferred" };
@@ -455,7 +470,7 @@ export function indexFile(db, file, options = {}) {
                 if (current?.offset !== expected)
                     return false;
                 // Another file may have taken the archived session over since it was measured.
-                if (archived && db.prepare("SELECT legacy FROM sessions WHERE sid = ?").pluck().get(session.sid) === 0)
+                if (archived && !isArchived(s, session.sid, s.legacy.get(session.sid)))
                     return false;
                 // Another file of the session became live since the claim was found released.
                 if (released && liveClaimer(s, file))

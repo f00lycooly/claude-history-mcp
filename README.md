@@ -111,11 +111,12 @@ no index in memory, so each copy uses tens of MB rather than GBs.
 **History outlives transcripts.** Claude Code deletes transcripts after about 30 days.
 The database never drops a session because its file has gone, so it becomes the long-term
 archive; `read_session` opens those sessions too.
-A session never shrinks because a newly found file has less in it: an archived session, or one
-whose transcript file is gone, is replaced only by a file that reaches its end time and holds at
-least as many messages. Other files are deferred and counted in the sweep output. `rebuild` keeps
-the archived copy of a session when the fresh index did not read every file the old copy had and
-the fresh copy does not cover it.
+A session never shrinks because a newly found file has less in it: an archived session (imported
+from the old index, or kept by a rebuild after its transcript went), or one whose transcript file
+is gone, is replaced only by a file that reaches its end time and holds at least as many messages.
+That check reads the whole file, so it runs in a sweep, not in the top-up before a search. Other
+files are deferred and counted in the sweep output. `rebuild` keeps the archived copy of a session
+when the fresh index did not read every file the old copy had and the fresh copy does not cover it.
 
 ## Commands
 

@@ -1,6 +1,7 @@
 /**
  * Build a fresh database from the transcripts beside the live one, carry over every
- * session the transcripts no longer have (the archive), then swap it in. An archived copy is
+ * session the transcripts no longer have (the archive, with legacy = 2, or 1 when imported
+ * from the old index), then swap it in. An archived copy is
  * also kept when the fresh index has less of a session (fewer rows, or an earlier end) and a
  * transcript file of it was not read by the fresh sweep: the fresh copy is dropped and the old one carried with
  * legacy = 2, so it is never shrunk.
@@ -22,7 +23,8 @@ const SESSION_COLUMNS = "id, project, cwd, git_branch, source, is_subagent, pare
  * True when the session had transcript files and the fresh sweep read every one of them (each
  * has a files row under the fresh session): its smaller count is a real result, since a rebuild
  * is how duplicated rows from an older index go away. A file that is on disk but was skipped
- * (a first-file-wins twin that lost the claim) was not read, so it does not count.
+ * (a first-file-wins twin that lost the claim) was not read, so it does not count. False when
+ * the old session had no files rows (an archived copy): then covers decides.
  */
 function allRead(oldPaths, freshPaths) {
     const read = new Set(freshPaths);
@@ -64,8 +66,12 @@ function carryArchive(fresh, oldPath) {
         const both = fresh
             .prepare(`SELECT o.sid AS oldSid, m.sid AS freshSid FROM old.sessions o JOIN main.sessions m ON m.id = o.id`)
             .all();
+        // A carried session is archived (legacy 2, or 1 when imported), so a file found later takes it
+        // over only when it covers it.
+        const archivedLegacy = (legacy) => (legacy === 1 ? 1 : 2);
+        const oldLegacy = fresh.prepare("SELECT legacy FROM old.sessions WHERE sid = ?").pluck();
         for (const { sid } of missing)
-            fresh.transaction(() => carry(sid))();
+            fresh.transaction(() => carry(sid, archivedLegacy(oldLegacy.get(sid))))();
         // The old copy stays when the fresh one has less in it.
         const oldFiles = fresh.prepare("SELECT path FROM old.files WHERE session_sid = ?").pluck();
         const freshFiles = fresh.prepare("SELECT path FROM main.files WHERE session_sid = ?").pluck();
@@ -81,7 +87,7 @@ function carryArchive(fresh, oldPath) {
                 for (const del of dropRest)
                     del.run(freshSid);
                 dropSession.run(freshSid);
-                carry(oldSid, old.legacy === 1 ? 1 : 2);
+                carry(oldSid, archivedLegacy(old.legacy));
             })();
             replaced++;
         }
