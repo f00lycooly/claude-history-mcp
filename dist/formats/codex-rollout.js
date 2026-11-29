@@ -101,7 +101,7 @@ import { basename, join } from "path";
 import { CONFIG } from "../config.js";
 import { readLines } from "../indexing/line-reader.js";
 import { UNKNOWN_PROJECT } from "../utils/path-encoder.js";
-import { readDir, readHeadLines, statFile } from "./fs-util.js";
+import { headHasType, readDir, readHeadLines, statFile } from "./fs-util.js";
 import { scanCell } from "./js-cell.js";
 /**
  * Start of a user message that Codex or a hook injected, not something the user typed.
@@ -554,7 +554,7 @@ export const codexRolloutFormat = {
     firstFileWins: true,
     list: listRollouts,
     // session_meta carries the cwd and git branch, so it is parsed however large its base instructions make it.
-    isMessageLine: (head) => head.includes('"type":"response_item"') || head.includes('"type":"turn_context"') || head.includes('"type":"session_meta"'),
+    isMessageLine: (head) => headHasType(head, ["response_item", "turn_context", "session_meta"]),
     translator: (file, resumed) => new RolloutTranslator(file, resumed),
 };
 //# sourceMappingURL=codex-rollout.js.map

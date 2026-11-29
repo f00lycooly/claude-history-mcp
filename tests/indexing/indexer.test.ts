@@ -6,7 +6,8 @@ import { indexFile } from '../../src/indexing/indexer.js';
 import { sweep } from '../../src/indexing/sweep.js';
 import { openDatabase } from '../../src/db/database.js';
 import {
-  assistantText, assistantThinking, codexLine, createCorpus, toolResult, toolUse, userLine, type Corpus,
+  assistantText, assistantThinking, codexLine, createCorpus, piSession, piUser, rolloutMessage, rolloutMeta, toolResult, toolUse,
+  userLine, type Corpus,
 } from '../helpers/corpus.js';
 
 type Row = { seq: number; role: string; prose: string; tool_input: string; tool_output: string; tools: string };
@@ -306,5 +307,48 @@ describe('incremental indexing by byte offset', () => {
     expect(first.messagesAdded).toBeGreaterThan(0);
     expect(first.messagesAdded + second.messagesAdded).toBe(50);
     expect(rows('s13')).toHaveLength(50);
+  });
+  describe('line shapes', () => {
+    const allProse = () =>
+      (corpus.open().prepare('SELECT prose FROM message_text ORDER BY id').all() as Array<{ prose: string }>).map((r) => r.prose);
+
+    it('skips a JSON null line and keeps indexing the file', () => {
+      // Arrange
+      const uuid = '11111111-1111-4111-8111-111111111111';
+      const pi = corpus.write(corpus.piPath('--work-app--', uuid), [piSession(uuid), piUser('pi before null')]);
+      corpus.appendRaw(pi, 'null\n');
+      corpus.append(pi, [piUser('pi after null')]);
+      const rollout = corpus.write(corpus.rolloutPath('2026-10-01', uuid), [rolloutMeta(uuid), rolloutMessage('user', 'rollout before null')]);
+      corpus.appendRaw(rollout, 'null\n');
+      corpus.append(rollout, [rolloutMessage('user', 'rollout after null')]);
+
+      // Act
+      indexFile(corpus.open(), corpus.file(pi));
+      indexFile(corpus.open(), corpus.file(rollout));
+
+      // Assert
+      expect(allProse()).toEqual(expect.arrayContaining(['pi before null', 'pi after null', 'rollout before null', 'rollout after null']));
+    });
+
+    it('indexes a large message line written with JSON whitespace', () => {
+      // Arrange
+      const padding = 'lorem '.repeat(50_000);
+      const spaced = (obj: object) => JSON.stringify(obj).replace('"type":"', '"type": "') + '\n';
+      const claude = corpus.sessionPath('-work-app', 'big-ws');
+      corpus.write(claude, []);
+      corpus.appendRaw(claude, spaced(userLine(`claude marker ${padding}`)));
+      const uuid = '22222222-2222-4222-8222-222222222222';
+      const pi = corpus.write(corpus.piPath('--work-app--', uuid), [piSession(uuid)]);
+      corpus.appendRaw(pi, spaced(piUser(`pi marker ${padding}`)));
+
+      // Act
+      indexFile(corpus.open(), corpus.file(claude));
+      indexFile(corpus.open(), corpus.file(pi));
+
+      // Assert
+      const prose = allProse();
+      expect(prose.filter((p) => p.startsWith('claude marker'))).toHaveLength(1);
+      expect(prose.filter((p) => p.startsWith('pi marker'))).toHaveLength(1);
+    });
   });
 });

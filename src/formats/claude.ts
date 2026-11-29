@@ -9,7 +9,7 @@
 import { basename, join } from "path";
 import { CONFIG } from "../config.js";
 import type { ListOptions, TranscriptFile } from "../parsers/transcript-files.js";
-import { readDir, statFile } from "./fs-util.js";
+import { headHasType, readDir, statFile } from "./fs-util.js";
 import type { TranscriptFormat } from "./types.js";
 
 /** Stored id of a subagent: its file name stem, qualified by the parent session. */
@@ -43,7 +43,7 @@ export function collectSubagents(
 
 /** Claude-shaped lines (the Claude format and the Codex feed): a user or assistant message. */
 export function isClaudeShapedMessage(head: string): boolean {
-  return head.includes('"type":"user"') || head.includes('"type":"assistant"');
+  return headHasType(head, ["user", "assistant"]);
 }
 
 export const claudeFormat: TranscriptFormat = {

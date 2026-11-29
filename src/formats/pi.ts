@@ -33,7 +33,7 @@ import { basename, join } from "path";
 import { CONFIG } from "../config.js";
 import type { TranscriptFile } from "../parsers/transcript-files.js";
 import { UNKNOWN_PROJECT } from "../utils/path-encoder.js";
-import { readDir, readFirstLine, statFile } from "./fs-util.js";
+import { headHasType, readDir, readFirstLine, statFile } from "./fs-util.js";
 import type { ClaudeLine, LineTranslator, TranscriptFormat } from "./types.js";
 
 const SHELL_TOOLS = new Set(["bash"]);
@@ -180,6 +180,6 @@ export const piFormat: TranscriptFormat = {
   projectFromContent: true,
   list: listSessions,
   // The session line is five short fields and never reaches the big-line check.
-  isMessageLine: (head) => head.includes('"type":"message"'),
+  isMessageLine: (head) => headHasType(head, ["message"]),
   translator: (file, resumed) => new PiTranslator(file, resumed),
 };

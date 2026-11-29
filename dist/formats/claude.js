@@ -7,7 +7,7 @@
  */
 import { basename, join } from "path";
 import { CONFIG } from "../config.js";
-import { readDir, statFile } from "./fs-util.js";
+import { headHasType, readDir, statFile } from "./fs-util.js";
 /** Stored id of a subagent: its file name stem, qualified by the parent session. */
 export function subagentSessionId(agentStem, parentSessionId) {
     return `${agentStem}@${parentSessionId}`;
@@ -34,7 +34,7 @@ export function collectSubagents(dir, projectDir, parentSessionId, out) {
 }
 /** Claude-shaped lines (the Claude format and the Codex feed): a user or assistant message. */
 export function isClaudeShapedMessage(head) {
-    return head.includes('"type":"user"') || head.includes('"type":"assistant"');
+    return headHasType(head, ["user", "assistant"]);
 }
 export const claudeFormat = {
     id: "claude",

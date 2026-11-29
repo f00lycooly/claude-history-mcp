@@ -18,6 +18,10 @@ export function statFile(path, base) {
         return null; // deleted between readdir and stat
     }
 }
+/** True when the head holds a `"type"` key whose value is one of `types`, whatever JSON whitespace surrounds the colon. */
+export function headHasType(head, types) {
+    return new RegExp(`"type"\\s*:\\s*"(?:${types.join("|")})"`).test(head);
+}
 const FIRST_LINE_MAX = 4 << 20;
 /** The first line of a file, up to a cap (a session_meta with its base instructions is large). */
 export function readFirstLine(path) {

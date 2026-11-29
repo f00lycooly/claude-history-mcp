@@ -30,10 +30,9 @@ import { formatOf } from "../formats/registry.js";
 import { claudeProjectDir, UNKNOWN_PROJECT } from "../utils/path-encoder.js";
 import { lineKey } from "./line-keys.js";
 import { readLines } from "./line-reader.js";
+import { parseLine } from "./line-parse.js";
 const HEAD_BYTES = 4096;
 const DEFAULT_BATCH_BYTES = 4 << 20;
-/** Lines this long are parsed only when their format says they look like a message (skips API dumps). */
-const BIG_LINE = 256 << 10;
 export function noDuplicates() {
     return { sameSession: 0, otherSession: 0, beforeUpgrade: 0 };
 }
@@ -489,15 +488,9 @@ export function indexFile(db, file, options = {}) {
             if (end === offset)
                 break;
             batch.lines.forEach((line, i) => {
-                if (line.length >= BIG_LINE && !format.isMessageLine(line.subarray(0, 2048).toString("utf8")))
+                const obj = parseLine(line, format); // a skipped line is never retried
+                if (!obj)
                     return;
-                let obj;
-                try {
-                    obj = JSON.parse(line.toString("utf8"));
-                }
-                catch {
-                    return; // a malformed line is skipped, never retried
-                }
                 for (const l of tr.translate(obj, batch.starts[i])) {
                     if (!keyed || isNew(l, batch.starts[i]))
                         builder.addLine(l);

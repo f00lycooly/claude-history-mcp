@@ -33,11 +33,10 @@ import type { TranscriptFile } from "../parsers/transcript-files.js";
 import { claudeProjectDir, UNKNOWN_PROJECT } from "../utils/path-encoder.js";
 import { lineKey } from "./line-keys.js";
 import { readLines } from "./line-reader.js";
+import { parseLine } from "./line-parse.js";
 
 const HEAD_BYTES = 4096;
 const DEFAULT_BATCH_BYTES = 4 << 20;
-/** Lines this long are parsed only when their format says they look like a message (skips API dumps). */
-const BIG_LINE = 256 << 10;
 
 export type Role = "user" | "assistant" | "tool";
 
@@ -609,13 +608,8 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
       if (end === offset) break;
 
       batch.lines.forEach((line, i) => {
-        if (line.length >= BIG_LINE && !format.isMessageLine(line.subarray(0, 2048).toString("utf8"))) return;
-        let obj: Record<string, unknown>;
-        try {
-          obj = JSON.parse(line.toString("utf8"));
-        } catch {
-          return; // a malformed line is skipped, never retried
-        }
+        const obj = parseLine(line, format); // a skipped line is never retried
+        if (!obj) return;
         for (const l of tr.translate(obj, batch.starts[i])) {
           if (!keyed || isNew(l, batch.starts[i])) builder.addLine(l);
         }
