@@ -279,6 +279,7 @@ function prepare(db) {
         latestOtherFile: db.prepare("SELECT * FROM files WHERE session_sid = ? AND path <> ? ORDER BY indexed_at DESC, path LIMIT 1"),
         shareTail: db.prepare(`UPDATE files SET tail_rowid = @tailRowid, tail_msg_id = @tailMsgId, pending_tools = @pendingTools
        WHERE session_sid = @sid AND path <> @path`),
+        deleteFile: db.prepare("DELETE FROM files WHERE path = ?"),
         rereadOtherFiles: db.prepare(`UPDATE files SET size = 0, mtime = 0, offset = 0, head = '', tail_rowid = NULL, tail_msg_id = NULL, pending_tools = ''
        WHERE session_sid = ? AND path <> ?`),
         insertSession: db.prepare(`INSERT INTO sessions(id, project, source, is_subagent, parent_session, title)
@@ -367,6 +368,7 @@ export function isDeferred(db, file) {
     catch {
         return false;
     }
+    // The claim check touches the disk only for a file that has a deferral record.
     const s = statements(db);
     if (s.file.get(file.path))
         return false;
@@ -419,6 +421,7 @@ export function indexFile(db, file, options = {}) {
         }
         let session = ensureSession(db, s, file);
         result.sessionSid = session.sid;
+        options.afterClaim?.();
         let row = s.file.get(file.path);
         const keyed = format.uuidLines === true;
         const replaced = row !== undefined &&
@@ -457,6 +460,11 @@ export function indexFile(db, file, options = {}) {
                 // Its lines go with its messages, and every other file of the session is read again.
                 s.deleteUuids.run(session.sid);
                 s.deleteCutoff.run(session.sid);
+                // A claimer that is gone loses its row, so it cannot feed the session again if it reappears.
+                if (released)
+                    for (const p of otherPaths(s, file))
+                        if (!existsSync(p))
+                            s.deleteFile.run(p);
                 s.rereadOtherFiles.run(session.sid, file.path);
                 s.upsertFile.run({
                     path: file.path, sid: session.sid, size: 0, mtime: 0, ino: file.ino, head: "", offset: 0,

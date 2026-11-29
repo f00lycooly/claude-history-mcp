@@ -47,6 +47,8 @@ export interface IndexFileOptions {
   batchBytes?: number;
   /** Test hook: runs after a batch is parsed, before its transaction starts. */
   beforeCommit?: () => void;
+  /** Test hook: runs after the claim check, before the session's stream is read. */
+  afterClaim?: () => void;
 }
 
 /** "deferred": the file holds less than the session it would replace, so nothing was written. */
@@ -364,6 +366,7 @@ function prepare(db: DB) {
       `UPDATE files SET tail_rowid = @tailRowid, tail_msg_id = @tailMsgId, pending_tools = @pendingTools
        WHERE session_sid = @sid AND path <> @path`
     ),
+    deleteFile: db.prepare("DELETE FROM files WHERE path = ?"),
     rereadOtherFiles: db.prepare(
       `UPDATE files SET size = 0, mtime = 0, offset = 0, head = '', tail_rowid = NULL, tail_msg_id = NULL, pending_tools = ''
        WHERE session_sid = ? AND path <> ?`
@@ -475,6 +478,7 @@ export function isDeferred(db: DB, file: TranscriptFile): boolean {
   } catch {
     return false;
   }
+  // The claim check touches the disk only for a file that has a deferral record.
   const s = statements(db);
   if (s.file.get(file.path)) return false;
   const session = s.session.get(file.sessionId) as SessionInfo | undefined;
@@ -530,6 +534,7 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
     }
     let session = ensureSession(db, s, file);
     result.sessionSid = session.sid;
+    options.afterClaim?.();
     let row = s.file.get(file.path) as FileRow | undefined;
     const keyed = format.uuidLines === true;
 
@@ -565,6 +570,8 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
         // Its lines go with its messages, and every other file of the session is read again.
         s.deleteUuids.run(session.sid);
         s.deleteCutoff.run(session.sid);
+        // A claimer that is gone loses its row, so it cannot feed the session again if it reappears.
+        if (released) for (const p of otherPaths(s, file)) if (!existsSync(p)) s.deleteFile.run(p);
         s.rereadOtherFiles.run(session.sid, file.path);
         s.upsertFile.run({
           path: file.path, sid: session.sid, size: 0, mtime: 0, ino: file.ino, head: "", offset: 0,

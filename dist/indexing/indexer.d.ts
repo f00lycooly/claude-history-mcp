@@ -30,6 +30,8 @@ export interface IndexFileOptions {
     batchBytes?: number;
     /** Test hook: runs after a batch is parsed, before its transaction starts. */
     beforeCommit?: () => void;
+    /** Test hook: runs after the claim check, before the session's stream is read. */
+    afterClaim?: () => void;
 }
 /** "deferred": the file holds less than the session it would replace, so nothing was written. */
 export type IndexStatus = "unchanged" | "indexed" | "raced" | "missing" | "deferred";

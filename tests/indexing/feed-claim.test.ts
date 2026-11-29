@@ -74,7 +74,7 @@ describe('a Codex session with a feed file and a rollout', () => {
     let ran = false;
 
     const result = indexFile(db, corpus.file(rollout), {
-      beforeCommit: () => {
+      afterClaim: () => {
         if (ran) return;
         ran = true;
         indexFile(other, corpus.file(feed));
@@ -86,5 +86,24 @@ describe('a Codex session with a feed file and a rollout', () => {
     expect(fileCount()).toBe(1);
     expect(indexFile(db, corpus.file(rollout)).status).toBe('unchanged');
     expect(prose()).toEqual(['feed one', 'feed two']);
+  });
+
+  it('does not let a feed that reappears at the same path feed the session again', () => {
+    const feed = corpus.write(corpus.codexPath('-work-app', SESSION), feedLines());
+    indexFile(db, corpus.file(feed));
+    const rollout = corpus.write(corpus.rolloutPath(DATE, U), [
+      rolloutMeta(U),
+      rolloutMessage('user', 'roll one', { timestamp: '2026-10-01T09:00:05Z' }),
+      rolloutMessage('assistant', 'roll two', { timestamp: '2026-10-01T09:00:10Z' }),
+    ]);
+    rmSync(feed);
+    expect(indexFile(db, corpus.file(rollout)).reset).toBe(true);
+
+    corpus.write(feed, feedLines());
+    const result = indexFile(db, corpus.file(feed));
+
+    expect(result.status).toBe('unchanged');
+    expect(prose()).toEqual(['roll one', 'roll two']);
+    expect(fileCount()).toBe(1);
   });
 });
