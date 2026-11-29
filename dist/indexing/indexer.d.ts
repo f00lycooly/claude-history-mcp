@@ -129,7 +129,11 @@ export declare function hasChanged(file: TranscriptFile, row: {
     mtime: number;
     ino: number;
 } | undefined): boolean;
-/** True when the file was found to hold less than the session it would replace and has not changed since. */
+/**
+ * True when the file was found to hold less than the session it would replace, has not changed
+ * since, and the reason still holds: the file has no files row and its session is still archived
+ * or its claim is still released. Another file taking the session over makes the record stale.
+ */
 export declare function isDeferred(db: DB, file: TranscriptFile): boolean;
 export declare function indexFile(db: DB, file: TranscriptFile, options?: IndexFileOptions): IndexFileResult;
 export {};

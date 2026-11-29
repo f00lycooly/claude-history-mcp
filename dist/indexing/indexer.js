@@ -267,7 +267,7 @@ export class RowBuilder {
 function prepare(db) {
     return {
         file: db.prepare("SELECT * FROM files WHERE path = ?"),
-        otherFile: db.prepare(`SELECT 1 FROM files f JOIN sessions s ON s.sid = f.session_sid WHERE s.id = ? AND f.path <> ?`),
+        otherFiles: db.prepare(`SELECT f.path FROM files f JOIN sessions s ON s.sid = f.session_sid WHERE s.id = ? AND f.path <> ?`).pluck(),
         session: db.prepare("SELECT sid, legacy, first_prompt, cwd, project, index_rev, context_copied FROM sessions WHERE id = ?"),
         rev: db.prepare("SELECT index_rev FROM sessions WHERE sid = ?").pluck(),
         uuidOwner: db.prepare("SELECT session_sid FROM line_uuids WHERE uuid = ?").pluck(),
@@ -338,19 +338,44 @@ function statements(db) {
 export function hasChanged(file, row) {
     return !row || row.size !== file.size || row.mtime !== file.mtimeMs || row.ino !== file.ino;
 }
+/** The other files of the file's session that have a files row. */
+const otherPaths = (s, file) => s.otherFiles.all(file.sessionId, file.path);
+/** The path of another file of the session that has a files row and still exists, if any. */
+function liveClaimer(s, file) {
+    return otherPaths(s, file).find((p) => existsSync(p));
+}
+/** True when other files of the session have files rows and none of them exists any more. */
+function claimReleased(s, file) {
+    const others = otherPaths(s, file);
+    return others.length > 0 && !others.some((p) => existsSync(p));
+}
 const deferredKey = (file) => `deferred:${file.path}`;
-/** True when the file was found to hold less than the session it would replace and has not changed since. */
+/**
+ * True when the file was found to hold less than the session it would replace, has not changed
+ * since, and the reason still holds: the file has no files row and its session is still archived
+ * or its claim is still released. Another file taking the session over makes the record stale.
+ */
 export function isDeferred(db, file) {
     const raw = getMeta(db, deferredKey(file));
     if (raw === undefined)
         return false;
     try {
         const d = JSON.parse(raw);
-        return d.size === file.size && d.mtime === file.mtimeMs && d.ino === file.ino;
+        if (d.size !== file.size || d.mtime !== file.mtimeMs || d.ino !== file.ino)
+            return false;
     }
     catch {
         return false;
     }
+    const s = statements(db);
+    if (s.file.get(file.path))
+        return false;
+    const session = s.session.get(file.sessionId);
+    if (!session)
+        return false;
+    if (session.legacy !== 0)
+        return true;
+    return formatOf(file.format).firstFileWins === true && claimReleased(s, file);
 }
 function ensureSession(db, s, file) {
     const existing = s.session.get(file.sessionId);
@@ -385,7 +410,7 @@ export function indexFile(db, file, options = {}) {
     }
     try {
         const format = formatOf(file.format);
-        if (format.firstFileWins && !s.file.get(file.path) && s.otherFile.get(file.sessionId, file.path)) {
+        if (format.firstFileWins && !s.file.get(file.path) && liveClaimer(s, file)) {
             if (!loggedClaimed.has(file.path)) {
                 loggedClaimed.add(file.path);
                 console.error(`claude-history: skipping ${file.path}: session ${file.sessionId} is already indexed from another file`);
@@ -402,7 +427,10 @@ export function indexFile(db, file, options = {}) {
         // reappears: the file takes it over only when it covers what is stored, then the session starts
         // over from the file. A file that holds less is deferred and the stored rows stay; an
         // unchanged deferred file is not measured again.
-        const takeover = row === undefined && session.legacy !== 0;
+        // A feed or rollout file whose session was claimed by a file that is gone takes over the same way.
+        const archived = row === undefined && session.legacy !== 0;
+        const released = row === undefined && format.firstFileWins === true && claimReleased(s, file);
+        const takeover = archived || released;
         if (takeover) {
             if (isDeferred(db, file))
                 return { ...result, status: "deferred" };
@@ -418,7 +446,10 @@ export function indexFile(db, file, options = {}) {
                 if (current?.offset !== expected)
                     return false;
                 // Another file may have taken the archived session over since it was measured.
-                if (takeover && db.prepare("SELECT legacy FROM sessions WHERE sid = ?").pluck().get(session.sid) === 0)
+                if (archived && db.prepare("SELECT legacy FROM sessions WHERE sid = ?").pluck().get(session.sid) === 0)
+                    return false;
+                // Another file of the session became live since the claim was found released.
+                if (released && liveClaimer(s, file))
                     return false;
                 db.prepare("DELETE FROM meta WHERE key = ?").run(deferredKey(file));
                 s.deleteMessages.run(session.sid);
@@ -544,6 +575,9 @@ export function indexFile(db, file, options = {}) {
                 committed = db.transaction(() => {
                     const current = s.file.get(file.path);
                     if ((current?.offset ?? 0) !== start || (current && current.ino !== file.ino))
+                        return false;
+                    // Another file claimed the session since this one was checked.
+                    if (!current && format.firstFileWins && liveClaimer(s, file))
                         return false;
                     // Another file of this session (or a reset) moved its stream since this view was read.
                     if (s.rev.get(session.sid) !== rev)

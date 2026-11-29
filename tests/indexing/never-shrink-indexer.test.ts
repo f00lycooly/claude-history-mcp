@@ -5,7 +5,7 @@ import { openDatabase } from '../../src/db/database.js';
 import { changedTranscripts, sweep, topUp } from '../../src/indexing/sweep.js';
 import { scopeOf } from '../../src/db/schema.js';
 import type { DB } from '../../src/db/database.js';
-import { indexFile } from '../../src/indexing/indexer.js';
+import { indexFile, isDeferred } from '../../src/indexing/indexer.js';
 import { assistantText, createCorpus, rolloutMessage, rolloutMeta, userLine, type Corpus } from '../helpers/corpus.js';
 
 const UUID = '44444444-4444-4444-8444-444444444444';
@@ -133,5 +133,22 @@ describe('a reappearing transcript and a legacy session', () => {
     expect(topUp(db, 1000)).toMatchObject({ indexed: 0, behind: 1 });
     expect(topUp(db, 1000)).toMatchObject({ indexed: 0, behind: 0 });
     expect(changedTranscripts(db).changed).toHaveLength(0);
+  });
+
+  it('stops reporting a file as deferred once another file has taken the archived session over', () => {
+    insertLegacy(db, `codex-${UUID}`, 3, END);
+    const a = corpus.write(corpus.rolloutPath('2026-10-01', UUID), [rolloutMeta(UUID)]);
+    expect(indexFile(db, corpus.file(a)).status).toBe('deferred');
+    expect(isDeferred(db, corpus.file(a))).toBe(true);
+
+    const b = corpus.write(corpus.codexPath('-work-app', `codex-${UUID}`), [
+      { type: 'user', cwd: '/work/app', timestamp: '2026-10-01T09:00:05Z', message: { role: 'user', content: 'one' } },
+      { type: 'assistant', timestamp: '2026-10-01T09:00:08Z', message: { role: 'assistant', content: 'two' } },
+      { type: 'user', timestamp: '2026-10-01T09:00:10Z', message: { role: 'user', content: 'three' } },
+    ]);
+    expect(indexFile(db, corpus.file(b)).reset).toBe(true);
+
+    expect(isDeferred(db, corpus.file(a))).toBe(false);
+    expect(changedTranscripts(db).changed.map((f) => f.path)).toContain(a);
   });
 });
