@@ -10,7 +10,7 @@ import { replaceSessionKnowledge } from "../knowledge/knowledge-store.js";
 import { loadParsedSession } from "../knowledge/parsed-session.js";
 import { saveSummary, summarizeSession } from "../knowledge/session-summarizer.js";
 import { listSubagentFiles, listTranscripts } from "../parsers/transcript-files.js";
-import { hasChanged, indexFile, noDuplicates } from "./indexer.js";
+import { hasChanged, indexFile, isDeferred, noDuplicates } from "./indexer.js";
 import { indexingOrder } from "./line-keys.js";
 /** Run FTS5 'optimize' once this many messages have been added since the last one. */
 const OPTIMIZE_AFTER_MESSAGES = 50_000;
@@ -33,7 +33,7 @@ function knownFiles(db) {
 export function changedTranscripts(db) {
     const known = knownFiles(db);
     const files = listTranscripts();
-    const changed = files.filter((f) => hasChanged(f, known.get(f.path)));
+    const changed = files.filter((f) => hasChanged(f, known.get(f.path)) && !isDeferred(db, f));
     changed.sort((a, b) => b.mtimeMs - a.mtimeMs);
     return { all: files.length, changed, files };
 }
@@ -138,7 +138,7 @@ export function sweep(db, options = {}) {
     try {
         const { all, changed, files } = changedTranscripts(db);
         const stats = {
-            transcripts: all, changed: changed.length, indexed: 0, reset: 0, raced: 0, vanished: 0, messagesAdded: 0,
+            transcripts: all, changed: changed.length, indexed: 0, reset: 0, raced: 0, vanished: 0, deferred: 0, messagesAdded: 0,
             bytesRead: 0, summarized: 0, optimized: false, vacuumed: false, sessions: 0, messages: 0, databaseBytes: 0, ms: 0,
             duplicates: noDuplicates(),
         };
@@ -164,6 +164,8 @@ export function sweep(db, options = {}) {
                 stats.raced++;
             if (result.status === "missing")
                 stats.vanished++;
+            if (result.status === "deferred")
+                stats.deferred++;
             if (result.reset)
                 stats.reset++;
             stats.messagesAdded += result.messagesAdded;
@@ -226,11 +228,11 @@ export function topUp(db, budgetMs = CONFIG.topUpBudgetMs) {
     const known = knownFiles(db);
     const changed = [];
     for (const file of listTranscripts({ includeSubagentsOf: () => false })) {
-        if (!hasChanged(file, known.get(file.path)))
+        if (!hasChanged(file, known.get(file.path)) || isDeferred(db, file))
             continue;
         changed.push(file);
         for (const sub of listSubagentFiles(file)) {
-            if (hasChanged(sub, known.get(sub.path)))
+            if (hasChanged(sub, known.get(sub.path)) && !isDeferred(db, sub))
                 changed.push(sub);
         }
     }

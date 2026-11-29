@@ -25,7 +25,7 @@
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "fs";
 import { createHash } from "crypto";
 import { CONFIG } from "../config.js";
-import type { DB } from "../db/database.js";
+import { getMeta, setMeta, type DB } from "../db/database.js";
 import { scopeOf } from "../db/schema.js";
 import { extractContent, isLocalCommandEcho, truncate, type ToolResult } from "../parsers/content-extractor.js";
 import { formatOf } from "../formats/registry.js";
@@ -445,6 +445,20 @@ export function hasChanged(file: TranscriptFile, row: { size: number; mtime: num
   return !row || row.size !== file.size || row.mtime !== file.mtimeMs || row.ino !== file.ino;
 }
 
+const deferredKey = (file: TranscriptFile): string => `deferred:${file.path}`;
+
+/** True when the file was found to hold less than the session it would replace and has not changed since. */
+export function isDeferred(db: DB, file: TranscriptFile): boolean {
+  const raw = getMeta(db, deferredKey(file));
+  if (raw === undefined) return false;
+  try {
+    const d = JSON.parse(raw) as { size?: number; mtime?: number; ino?: number };
+    return d.size === file.size && d.mtime === file.mtimeMs && d.ino === file.ino;
+  } catch {
+    return false;
+  }
+}
+
 type SessionInfo = {
   sid: number; legacy: number; first_prompt: string | null; cwd: string | null; project: string; index_rev: number; context_copied: number;
 };
@@ -464,9 +478,6 @@ function ensureSession(db: DB, s: Statements, file: TranscriptFile): SessionInfo
   }).immediate();
   return s.session.get(file.sessionId) as SessionInfo;
 }
-
-/** Files found to hold less than the archived session they would replace, and their size then. */
-const deferredAt = new Map<string, number>();
 
 /** Paths already reported as skipped, so a sweep logs each once per process. */
 const loggedClaimed = new Set<string>();
@@ -506,18 +517,20 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
     // unchanged deferred file is not measured again.
     const takeover = row === undefined && session.legacy !== 0;
     if (takeover) {
-      if (deferredAt.get(file.path) === file.size) return { ...result, status: "deferred" };
+      if (isDeferred(db, file)) return { ...result, status: "deferred" };
       if (!covers(storedCoverage(db, session.sid), measureFile(fd, file))) {
-        deferredAt.set(file.path, file.size);
+        setMeta(db, deferredKey(file), JSON.stringify({ size: file.size, mtime: file.mtimeMs, ino: file.ino }));
         return { ...result, status: "deferred" };
       }
-      deferredAt.delete(file.path);
     }
     if (replaced || takeover) {
       const expected = row?.offset;
       const ok = db.transaction(() => {
         const current = s.file.get(file.path) as FileRow | undefined;
         if (current?.offset !== expected) return false;
+        // Another file may have taken the archived session over since it was measured.
+        if (takeover && (db.prepare("SELECT legacy FROM sessions WHERE sid = ?").pluck().get(session.sid) as number) === 0) return false;
+        db.prepare("DELETE FROM meta WHERE key = ?").run(deferredKey(file));
         s.deleteMessages.run(session.sid);
         s.resetSession.run(session.sid);
         // Its lines go with its messages, and every other file of the session is read again.

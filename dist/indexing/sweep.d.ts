@@ -30,6 +30,8 @@ export interface SweepStats {
     reset: number;
     raced: number;
     vanished: number;
+    /** Files that hold less than the archived session they would replace; nothing was written. */
+    deferred: number;
     messagesAdded: number;
     bytesRead: number;
     summarized: number;

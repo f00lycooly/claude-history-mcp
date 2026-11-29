@@ -11,7 +11,7 @@ import { replaceSessionKnowledge } from "../knowledge/knowledge-store.js";
 import { loadParsedSession } from "../knowledge/parsed-session.js";
 import { saveSummary, summarizeSession } from "../knowledge/session-summarizer.js";
 import { listSubagentFiles, listTranscripts, type TranscriptFile } from "../parsers/transcript-files.js";
-import { hasChanged, indexFile, noDuplicates, type DuplicateLines } from "./indexer.js";
+import { hasChanged, indexFile, isDeferred, noDuplicates, type DuplicateLines } from "./indexer.js";
 import { indexingOrder, type LineHolder } from "./line-keys.js";
 
 /** Run FTS5 'optimize' once this many messages have been added since the last one. */
@@ -39,7 +39,7 @@ function knownFiles(db: DB): Map<string, FileState> {
 export function changedTranscripts(db: DB): { all: number; changed: TranscriptFile[]; files: TranscriptFile[] } {
   const known = knownFiles(db);
   const files = listTranscripts();
-  const changed = files.filter((f) => hasChanged(f, known.get(f.path)));
+  const changed = files.filter((f) => hasChanged(f, known.get(f.path)) && !isDeferred(db, f));
   changed.sort((a, b) => b.mtimeMs - a.mtimeMs);
   return { all: files.length, changed, files };
 }
@@ -94,6 +94,8 @@ export interface SweepStats {
   reset: number;
   raced: number;
   vanished: number;
+  /** Files that hold less than the archived session they would replace; nothing was written. */
+  deferred: number;
   messagesAdded: number;
   bytesRead: number;
   summarized: number;
@@ -182,7 +184,7 @@ export function sweep(db: DB, options: SweepOptions = {}): SweepStats {
   try {
     const { all, changed, files } = changedTranscripts(db);
     const stats: SweepStats = {
-      transcripts: all, changed: changed.length, indexed: 0, reset: 0, raced: 0, vanished: 0, messagesAdded: 0,
+      transcripts: all, changed: changed.length, indexed: 0, reset: 0, raced: 0, vanished: 0, deferred: 0, messagesAdded: 0,
       bytesRead: 0, summarized: 0, optimized: false, vacuumed: false, sessions: 0, messages: 0, databaseBytes: 0, ms: 0,
       duplicates: noDuplicates(),
     };
@@ -204,6 +206,7 @@ export function sweep(db: DB, options: SweepOptions = {}): SweepStats {
       if (result.status === "indexed") stats.indexed++;
       if (result.status === "raced") stats.raced++;
       if (result.status === "missing") stats.vanished++;
+      if (result.status === "deferred") stats.deferred++;
       if (result.reset) stats.reset++;
       stats.messagesAdded += result.messagesAdded;
       stats.bytesRead += result.bytesRead;
@@ -276,10 +279,10 @@ export function topUp(db: DB, budgetMs = CONFIG.topUpBudgetMs): TopUpResult {
   const known = knownFiles(db);
   const changed: TranscriptFile[] = [];
   for (const file of listTranscripts({ includeSubagentsOf: () => false })) {
-    if (!hasChanged(file, known.get(file.path))) continue;
+    if (!hasChanged(file, known.get(file.path)) || isDeferred(db, file)) continue;
     changed.push(file);
     for (const sub of listSubagentFiles(file)) {
-      if (hasChanged(sub, known.get(sub.path))) changed.push(sub);
+      if (hasChanged(sub, known.get(sub.path)) && !isDeferred(db, sub)) changed.push(sub);
     }
   }
   changed.sort((a, b) => b.mtimeMs - a.mtimeMs);

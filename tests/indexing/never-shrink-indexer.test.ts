@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { statSync } from 'fs';
+import { statSync, utimesSync } from 'fs';
+import { join } from 'path';
+import { openDatabase } from '../../src/db/database.js';
+import { changedTranscripts, sweep, topUp } from '../../src/indexing/sweep.js';
 import { scopeOf } from '../../src/db/schema.js';
 import type { DB } from '../../src/db/database.js';
 import { indexFile } from '../../src/indexing/indexer.js';
@@ -75,22 +78,60 @@ describe('a reappearing transcript and a legacy session', () => {
     expect(sessionState(db, CLAUDE_ID).legacy).toBe(0);
   });
 
-  it('does not measure an unchanged deferred file again, and does once it changes', () => {
+  const deferredRow = (d: DB) => d.prepare("SELECT value FROM meta WHERE key LIKE 'deferred:%'").all();
+
+  it('does not measure an unchanged deferred file again, even on a new connection', () => {
     insertLegacy(db, `codex-${UUID}`, 3, END);
     const lines = (ts: string) => [rolloutMeta(UUID), rolloutMessage('user', 'x', { timestamp: ts })];
     const path = corpus.write(corpus.rolloutPath('2026-10-01', UUID), lines('2026-10-01T09:00:01Z'));
+    const before = statSync(path);
     expect(indexFile(db, corpus.file(path)).status).toBe('deferred');
-    const size = statSync(path).size;
+    expect(deferredRow(db)).toHaveLength(1);
 
-    // Same size, but content that would now cover the session: only a fresh measurement could see it.
+    // Same size, mtime and inode, but content that would now cover: only a fresh measurement could see it.
     corpus.write(path, lines('2026-10-01T09:00:11Z'));
-    expect(statSync(path).size).toBe(size);
+    utimesSync(path, before.atimeMs / 1000, before.mtimeMs / 1000);
+    const other = openDatabase(join(corpus.dataDir, 'history.db'));
+    try {
+      expect(indexFile(other, corpus.file(path)).status).toBe('deferred');
+    } finally {
+      other.close();
+    }
+  });
+
+  it('measures a deferred file again once it changes, then takes over and drops the record', () => {
+    insertLegacy(db, `codex-${UUID}`, 3, END);
+    const path = corpus.write(corpus.rolloutPath('2026-10-01', UUID), [
+      rolloutMeta(UUID), rolloutMessage('user', 'x', { timestamp: '2026-10-01T09:00:01Z' }),
+    ]);
     expect(indexFile(db, corpus.file(path)).status).toBe('deferred');
 
-    // A different size is measured again; the file now covers the session.
     corpus.append(path, [rolloutMessage('assistant', 'y', { timestamp: '2026-10-01T09:00:12Z' })]);
     const result = indexFile(db, corpus.file(path));
+
     expect(result.status).toBe('indexed');
     expect(result.reset).toBe(true);
+    expect(deferredRow(db)).toHaveLength(0);
+  });
+
+  it('counts a deferred file in a sweep and then no longer sees it as changed', () => {
+    insertLegacy(db, `codex-${UUID}`, 3, END);
+    corpus.write(corpus.rolloutPath('2026-10-01', UUID), [rolloutMeta(UUID)]);
+
+    const first = sweep(db);
+    const second = sweep(db);
+
+    expect(first).toMatchObject({ changed: 1, deferred: 1, indexed: 0 });
+    expect(second).toMatchObject({ changed: 0, deferred: 0, indexed: 0 });
+    expect(sessionState(db, `codex-${UUID}`)).toEqual({ legacy: 1, n: 3 });
+  });
+
+  it('does not count a deferred file as behind in a top-up or in the changed list', () => {
+    insertLegacy(db, `codex-${UUID}`, 3, END);
+    corpus.write(corpus.rolloutPath('2026-10-01', UUID), [rolloutMeta(UUID)]);
+
+    expect(topUp(db, 1000)).toMatchObject({ indexed: 0, behind: 1 });
+    expect(topUp(db, 1000)).toMatchObject({ indexed: 0, behind: 0 });
+    expect(changedTranscripts(db).changed).toHaveLength(0);
   });
 });

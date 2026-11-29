@@ -21,7 +21,7 @@
  * file can be found under two spellings of one project path. The copies are skipped, so a
  * search finds the text once, in the session that had it first.
  */
-import type { DB } from "../db/database.js";
+import { type DB } from "../db/database.js";
 import type { TranscriptFile } from "../parsers/transcript-files.js";
 export type Role = "user" | "assistant" | "tool";
 export interface IndexFileOptions {
@@ -129,6 +129,8 @@ export declare function hasChanged(file: TranscriptFile, row: {
     mtime: number;
     ino: number;
 } | undefined): boolean;
+/** True when the file was found to hold less than the session it would replace and has not changed since. */
+export declare function isDeferred(db: DB, file: TranscriptFile): boolean;
 export declare function indexFile(db: DB, file: TranscriptFile, options?: IndexFileOptions): IndexFileResult;
 export {};
 //# sourceMappingURL=indexer.d.ts.map
