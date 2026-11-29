@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { closeSync, openSync } from 'fs';
 import { covers, measureFile, storedCoverage } from '../../src/indexing/never-shrink.js';
 import { indexFile } from '../../src/indexing/indexer.js';
-import { createCorpus, rolloutMessage, rolloutMeta, type Corpus } from '../helpers/corpus.js';
+import { assistantText, createCorpus, rolloutMessage, rolloutMeta, toolResult, toolUse, type Corpus } from '../helpers/corpus.js';
 
 describe('covers', () => {
   it('accepts a candidate equal to the stored session', () => {
@@ -78,5 +78,24 @@ describe('measureFile and storedCoverage', () => {
     const sid = (db.prepare('SELECT sid FROM sessions').get() as { sid: number }).sid;
 
     expect(storedCoverage(db, sid)).toEqual({ count: 2, endTime: Date.parse('2026-10-01T09:00:05Z'), legacy: 0 });
+  });
+
+  it('measures the same end time the index stores when later lines merge into an earlier row', () => {
+    const path = corpus.write(corpus.sessionPath('-work-app', 's9'), [
+      toolUse('Bash', { command: 'ls' }, { id: 'm1', toolUseId: 't1', timestamp: '2026-10-01T09:00:01Z' }),
+      assistantText('more of the turn', { id: 'm1', timestamp: '2026-10-01T09:00:02Z' }),
+      toolResult('done', { toolUseId: 't1', timestamp: '2026-10-01T09:00:09Z' }),
+    ]);
+    const db = corpus.open();
+    indexFile(db, corpus.file(path));
+    const sid = (db.prepare('SELECT sid FROM sessions').get() as { sid: number }).sid;
+    const stored = storedCoverage(db, sid);
+
+    const measured = measure(path);
+
+    expect(stored.endTime).toBe(Date.parse('2026-10-01T09:00:09Z'));
+    expect(measured.endTime).toBe(stored.endTime);
+    expect(measured.count).toBe(stored.count);
+    expect(covers(stored, measured)).toBe(true);
   });
 });

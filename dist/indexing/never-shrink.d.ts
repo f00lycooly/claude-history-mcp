@@ -4,7 +4,9 @@
  *
  * measureFile is a dry run over a whole file: it counts the rows the indexer would build and
  * the latest row time, without touching the database. It does no uuid dedup, so a keyed line
- * that another session owns still counts; the count can only be too high, never too low.
+ * that another session owns still counts; the count can only be too high, never too low. The
+ * end time is the latest line time the builder saw (what sessions.end_time stores), which also
+ * covers lines merged into an earlier row. Read errors propagate to the caller.
  */
 import type { DB } from "../db/database.js";
 import type { TranscriptFile } from "../parsers/transcript-files.js";

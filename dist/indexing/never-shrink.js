@@ -4,7 +4,9 @@
  *
  * measureFile is a dry run over a whole file: it counts the rows the indexer would build and
  * the latest row time, without touching the database. It does no uuid dedup, so a keyed line
- * that another session owns still counts; the count can only be too high, never too low.
+ * that another session owns still counts; the count can only be too high, never too low. The
+ * end time is the latest line time the builder saw (what sessions.end_time stores), which also
+ * covers lines merged into an earlier row. Read errors propagate to the caller.
  */
 import { formatOf } from "../formats/registry.js";
 import { RowBuilder, parsePendingTools } from "./indexer.js";
@@ -23,14 +25,6 @@ export function measureFile(fd, file) {
     const tr = format.translator(file, false);
     const builder = new RowBuilder(null, 0, false, parsePendingTools(undefined));
     let count = 0;
-    let endTime = null;
-    const tally = (rows) => {
-        for (const r of rows) {
-            count++;
-            if (r.ts !== null && (endTime === null || r.ts > endTime))
-                endTime = r.ts;
-        }
-    };
     let offset = 0;
     for (;;) {
         const batch = readLines(fd, offset, BATCH_BYTES);
@@ -44,12 +38,12 @@ export function measureFile(fd, file) {
                 builder.addLine(l);
         });
         // Finished rows are tallied as they close; the open tail stays in the builder for later lines.
-        tally(builder.finished.splice(0).filter((r) => r.dirty));
+        count += builder.finished.splice(0).filter((r) => r.dirty).length;
         offset = batch.end;
     }
     if (builder.pending?.dirty)
-        tally([builder.pending]);
-    return { count, endTime };
+        count++;
+    return { count, endTime: builder.update.maxTs };
 }
 /** The stored session's row count, end time and legacy flag. */
 export function storedCoverage(db, sid) {
