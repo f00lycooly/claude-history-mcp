@@ -60,6 +60,7 @@ function sweepLine(stats) {
         ? "Nothing changed"
         : `Indexed ${n(stats.indexed)} of ${n(stats.changed)} changed transcripts (+${n(stats.messagesAdded)} messages` +
             `${stats.reset ? `, ${stats.reset} re-read from scratch` : ""}${stats.raced ? `, ${stats.raced} left to another indexer` : ""}` +
+            `${stats.deferred ? `, ${n(stats.deferred)} deferred as they hold less than the session they would replace` : ""}` +
             `${duplicateLine(stats)})`;
     return `${changed} in ${(stats.ms / 1000).toFixed(1)} s; ${n(stats.transcripts)} transcripts on disk, ` +
         `${n(stats.sessions)} sessions and ${n(stats.messages)} messages in the database (${bytes(stats.databaseBytes)})` +
@@ -90,7 +91,8 @@ async function runRebuild(args) {
         console.log(args.flags.has("json")
             ? JSON.stringify(stats)
             : `Rebuilt: ${sweepLine(stats.sweep)} Kept ${n(stats.carriedSessions)} archived sessions (${n(stats.carriedMessages)} messages) whose transcripts are gone` +
-                `${stats.carriedSharedLines ? ` (${n(stats.carriedSharedLines)} of their lines also held by a re-read session)` : ""}.`);
+                `${stats.carriedSharedLines ? ` (${n(stats.carriedSharedLines)} of their lines also held by a re-read session)` : ""}` +
+                `${stats.replacedSessions ? `, and the archived copy of ${n(stats.replacedSessions)} sessions whose fresh copy had less` : ""}.`);
         return 0;
     }
     catch (error) {
@@ -164,7 +166,7 @@ function runStatus(args) {
         }
         console.log([
             `Database: ${status.database} (${bytes(status.bytes)})`,
-            `Sessions: ${n(status.sessions)} (${SOURCES.map((s) => `${n(sessionsOf(status.sessionsBySource, s))} ${SOURCE_LABELS[s]}`).join(", ")}, ${n(status.subagentSessions)} subagent runs, ${n(status.archivedSessions)} archived from the old index)`,
+            `Sessions: ${n(status.sessions)} (${SOURCES.map((s) => `${n(sessionsOf(status.sessionsBySource, s))} ${SOURCE_LABELS[s]}`).join(", ")}, ${n(status.subagentSessions)} subagent runs, ${n(status.archivedSessions)} archived)`,
             `Messages: ${n(status.messages)}, oldest ${formatDateTime(status.oldestMessage)}, newest ${formatDateTime(status.newestMessage)}`,
             `Files behind: ${n(status.filesBehind)} of ${n(status.transcripts)} transcripts changed since they were indexed`,
             `Last sweep: ${lastSweep ? `${formatDateTime(lastSweep)}${status.lastSweepMs !== null ? ` (took ${(status.lastSweepMs / 1000).toFixed(1)} s)` : ""}` : "never"}`,

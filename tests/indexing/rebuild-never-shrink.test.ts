@@ -105,6 +105,16 @@ describe('rebuild with a session whose fresh copy has less', () => {
     expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
   });
 
+  it('names the deferred files and the replaced sessions in the human output', async () => {
+    corpus.write(corpus.rolloutPath(DATE, U), [rolloutMeta(U)]);
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    expect(await runCommand('rebuild', [])).toBe(0);
+    expect(String(log.mock.calls[0][0])).toContain(', and the archived copy of 1 sessions whose fresh copy had less.');
+    expect(await runCommand('sweep', [])).toBe(0);
+    expect(String(log.mock.calls[1][0])).toContain(', 1 deferred as they hold less than the session they would replace');
+  });
+
   it('carries a session whose transcript is gone as legacy 2 and keeps it over two rebuilds', async () => {
     const first = await rebuild(livePath);
     expect(first.carriedSessions).toBe(1);
