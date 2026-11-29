@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { rmSync } from 'fs';
+import { rmSync, utimesSync } from 'fs';
 import { join } from 'path';
 import type { DB } from '../../src/db/database.js';
 import { runCommand } from '../../src/cli/commands.js';
@@ -73,5 +73,34 @@ describe('rebuild with a session whose fresh copy has less', () => {
     expect(stats.replacedSessions).toBe(0);
     expect(prose()).toEqual(['roll one', 'roll two', 'roll three']);
     expect(session().legacy).toBe(0);
+  });
+
+  it('keeps the feed when a newer header-only rollout won the claim and the feed is still on disk', async () => {
+    corpus.write(feed, feedLines());
+    const rollout = corpus.write(corpus.rolloutPath(DATE, U), [rolloutMeta(U)]);
+    const later = new Date(Date.now() + 60_000);
+    utimesSync(rollout, later, later);
+
+    const stats = await rebuild(livePath);
+
+    expect(stats.replacedSessions).toBe(1);
+    expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
+    expect(session().legacy).toBe(2);
+    // The feed covers the session, so it may take it over from the archived copy.
+    const result = indexFile(db, corpus.file(feed));
+    expect(result.status).toBe('indexed');
+    expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
+    expect(session().legacy).toBe(0);
+  });
+
+  it('keeps legacy 1 on a carried imported session', async () => {
+    db.prepare('UPDATE sessions SET legacy = 1').run();
+    corpus.write(corpus.rolloutPath(DATE, U), [rolloutMeta(U)]);
+
+    const stats = await rebuild(livePath);
+
+    expect(stats.replacedSessions).toBe(1);
+    expect(session().legacy).toBe(1);
+    expect(prose()).toEqual(['feed one', 'feed two', 'feed three']);
   });
 });

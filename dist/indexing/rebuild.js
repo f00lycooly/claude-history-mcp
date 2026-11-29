@@ -2,7 +2,7 @@
  * Build a fresh database from the transcripts beside the live one, carry over every
  * session the transcripts no longer have (the archive), then swap it in. An archived copy is
  * also kept when the fresh index has less of a session (fewer rows, or an earlier end) and a
- * transcript file of it is gone: the fresh copy is dropped and the old one carried with
+ * transcript file of it was not read by the fresh sweep: the fresh copy is dropped and the old one carried with
  * legacy = 2, so it is never shrunk.
  *
  * The swap uses SQLite's online backup into the live file rather than a rename: servers
@@ -19,12 +19,14 @@ import { acquireLock, releaseLock, sweep, SweepBusyError } from "./sweep.js";
 const SESSION_COLUMNS = "id, project, cwd, git_branch, source, is_subagent, parent_session, title, first_prompt, start_time, end_time, message_count, legacy, " +
     "index_rev, context_copied";
 /**
- * True when the session had transcript files and every one is still there: the fresh sweep read
- * all of them, so its smaller count is a real result (a rebuild is how duplicated rows from an
- * older index go away), not a loss. A session with no file, or a file gone, is not covered by it.
+ * True when the session had transcript files and the fresh sweep read every one of them (each
+ * has a files row under the fresh session): its smaller count is a real result, since a rebuild
+ * is how duplicated rows from an older index go away. A file that is on disk but was skipped
+ * (a first-file-wins twin that lost the claim) was not read, so it does not count.
  */
-function stillOnDisk(paths) {
-    return paths.length > 0 && paths.every((p) => existsSync(p));
+function allRead(oldPaths, freshPaths) {
+    const read = new Set(freshPaths);
+    return oldPaths.length > 0 && oldPaths.every((p) => read.has(p));
 }
 function carryArchive(fresh, oldPath) {
     fresh.prepare("ATTACH DATABASE ? AS old").run(oldPath);
@@ -42,10 +44,14 @@ function carryArchive(fresh, oldPath) {
         const copyUuids = fresh.prepare("INSERT OR IGNORE INTO main.line_uuids(uuid, session_sid) SELECT uuid, ? FROM old.line_uuids WHERE session_sid = ?");
         const countUuids = fresh.prepare("SELECT count(*) FROM old.line_uuids WHERE session_sid = ?").pluck();
         let sharedLines = 0;
+        const setLegacy = fresh.prepare("UPDATE main.sessions SET legacy = ? WHERE sid = ?");
+        const dropMessages = fresh.prepare("DELETE FROM main.messages WHERE session_sid = ?");
+        const dropRest = ["line_uuids", "line_uuid_cutoffs", "files"].map((t) => fresh.prepare(`DELETE FROM main.${t} WHERE session_sid = ?`));
+        const dropSession = fresh.prepare("DELETE FROM main.sessions WHERE sid = ?");
         const carry = (sid, legacy) => {
             const newSid = Number(copySession.run(sid).lastInsertRowid);
             if (legacy !== undefined)
-                fresh.prepare("UPDATE main.sessions SET legacy = ? WHERE sid = ?").run(legacy, newSid);
+                setLegacy.run(legacy, newSid);
             sharedLines += countUuids.get(sid) - copyUuids.run(newSid, sid).changes;
             // The FTS scope names the session's id in this database, so each row is rewritten.
             for (const row of oldMessages.all(sid)) {
@@ -54,24 +60,27 @@ function carryArchive(fresh, oldPath) {
                 messages++;
             }
         };
-        for (const { sid } of missing)
-            fresh.transaction(() => carry(sid))();
-        // A session both databases have: the old copy stays when the fresh one has less in it.
+        // Sessions both databases have, taken before the carry so carried ones are not checked again.
         const both = fresh
             .prepare(`SELECT o.sid AS oldSid, m.sid AS freshSid FROM old.sessions o JOIN main.sessions m ON m.id = o.id`)
             .all();
+        for (const { sid } of missing)
+            fresh.transaction(() => carry(sid))();
+        // The old copy stays when the fresh one has less in it.
         const oldFiles = fresh.prepare("SELECT path FROM old.files WHERE session_sid = ?").pluck();
+        const freshFiles = fresh.prepare("SELECT path FROM main.files WHERE session_sid = ?").pluck();
         let replaced = 0;
         for (const { oldSid, freshSid } of both) {
             const old = storedCoverage(fresh, oldSid, "old");
-            if (covers(old, storedCoverage(fresh, freshSid)) || stillOnDisk(oldFiles.all(oldSid)))
+            if (covers(old, storedCoverage(fresh, freshSid)) || allRead(oldFiles.all(oldSid), freshFiles.all(freshSid)))
                 continue;
             fresh.transaction(() => {
-                fresh.prepare("DELETE FROM main.messages WHERE session_sid = ?").run(freshSid);
-                for (const table of ["line_uuids", "line_uuid_cutoffs", "files"]) {
-                    fresh.prepare(`DELETE FROM main.${table} WHERE session_sid = ?`).run(freshSid);
-                }
-                fresh.prepare("DELETE FROM main.sessions WHERE sid = ?").run(freshSid);
+                // Lines owned only by the dropped fresh copy are not handed to another session (a known limit,
+                // seen only when a fork copied lines that this session alone had read).
+                dropMessages.run(freshSid);
+                for (const del of dropRest)
+                    del.run(freshSid);
+                dropSession.run(freshSid);
                 carry(oldSid, old.legacy === 1 ? 1 : 2);
             })();
             replaced++;
