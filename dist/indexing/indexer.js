@@ -304,7 +304,8 @@ function prepare(db) {
         shareTail: db.prepare(`UPDATE files SET tail_rowid = @tailRowid, tail_msg_id = @tailMsgId, pending_tools = @pendingTools
        WHERE session_sid = @sid AND path <> @path`),
         deleteFile: db.prepare("DELETE FROM files WHERE path = ?"),
-        rereadOtherFiles: db.prepare(`UPDATE files SET size = 0, mtime = 0, offset = 0, head = '', tail_rowid = NULL, tail_msg_id = NULL, pending_tools = ''
+        // ino = 0: read from the start whatever inode the file now has (no real file has inode 0).
+        rereadOtherFiles: db.prepare(`UPDATE files SET size = 0, mtime = 0, ino = 0, offset = 0, head = '', tail_rowid = NULL, tail_msg_id = NULL, pending_tools = ''
        WHERE session_sid = ? AND path <> ?`),
         insertSession: db.prepare(`INSERT INTO sessions(id, project, source, is_subagent, parent_session, title)
        VALUES (@id, @project, @source, @isSubagent, @parent, @title) ON CONFLICT(id) DO NOTHING`),
@@ -522,11 +523,12 @@ export function indexFile(db, file, options = {}) {
         // it covers what is stored. A file with less (say a client's truncated or colliding copy pushed
         // over it) is deferred: its files row and the session's rows stay, and it is measured again
         // only once it changes, always from zero, since the stale offset no longer says what was read.
-        // A row at offset 0 (nothing read yet, as a reset of another file of the session leaves it)
-        // has nothing to replace, whatever inode it last saw: the file is simply read from its start.
+        // A row with inode 0 (a reset of another file of the session set it back to its start) takes
+        // whatever inode the file now has. A reset's own row keeps the inode it measured, so a file
+        // swapped in before its first batch is a replacement too.
         const deferral = row !== undefined ? readDeferral(db, file) : undefined;
-        const replaced = row !== undefined && row.offset > 0 && (deferral?.replaced === true ||
-            row.ino !== file.ino || file.size < row.offset || !headMatches(fd, row.head));
+        const replaced = row !== undefined && (deferral?.replaced === true ||
+            (row.ino !== 0 && row.ino !== file.ino) || file.size < row.offset || !headMatches(fd, row.head));
         // An archived session (imported from the old index, or carried by a rebuild) whose transcript
         // reappears: the file takes it over only when it covers what is stored, then the session starts
         // over from the file. A file that holds less is deferred and the stored rows stay; an
@@ -698,8 +700,8 @@ export function indexFile(db, file, options = {}) {
             try {
                 committed = db.transaction(() => {
                     const current = s.file.get(file.path);
-                    // (A row at offset 0 has read nothing, so the inode it last saw says nothing.)
-                    if ((current?.offset ?? 0) !== start || (current && current.offset > 0 && current.ino !== file.ino))
+                    // (Inode 0: a row set back to its start by another file's reset, which takes any inode.)
+                    if ((current?.offset ?? 0) !== start || (current && current.ino !== 0 && current.ino !== file.ino))
                         return false;
                     // Another file claimed the session since this one was checked.
                     if (!current && format.firstFileWins && liveClaimer(s, file))

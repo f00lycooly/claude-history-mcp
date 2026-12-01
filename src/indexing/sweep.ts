@@ -280,7 +280,11 @@ export function topUp(db: DB, budgetMs = CONFIG.topUpBudgetMs): TopUpResult {
   const known = knownFiles(db);
   const changed: TranscriptFile[] = [];
   const listed = listTranscripts({ includeSubagentsOf: () => false });
-  dropRestoredDeferrals(db, listed);
+  try {
+    withBusyTimeout(db, budgetMs, () => dropRestoredDeferrals(db, listed));
+  } catch (error) {
+    if (!isBusyError(error)) throw error; // a sweep holds the write lock: it drops them itself
+  }
   for (const file of listed) {
     if (!hasChanged(file, known.get(file.path)) || isDeferred(db, file)) continue;
     changed.push(file);

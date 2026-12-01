@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renameSync, statSync, truncateSync, utimesSync, writeFileSync } from 'fs';
 import { join } from 'path';
-import type { DB } from '../../src/db/database.js';
+import { openDatabase, type DB } from '../../src/db/database.js';
 import { indexFile, isDeferred } from '../../src/indexing/indexer.js';
 import * as neverShrink from '../../src/indexing/never-shrink.js';
 import { rebuild } from '../../src/indexing/rebuild.js';
@@ -240,6 +240,57 @@ describe('a stored transcript replaced by one with less', () => {
     expect(topUp(db, 60_000)).toMatchObject({ indexed: 1, behind: 0 });
     expect(measure).not.toHaveBeenCalled();
     expect(prose()).toEqual(['one', 'two', 'three', 'four', 'five']);
+  });
+
+  it('does not let a top-up refill a just-reset session from a smaller file at a new inode', () => {
+    const covering = [...original(), userLine('five', { timestamp: ts(50) })];
+    const swap = (lines: object[]) => {
+      const tmp = join(corpus.root, `swap-${Math.random()}.jsonl`);
+      writeFileSync(tmp, text(lines));
+      renameSync(tmp, path);
+    };
+    swap(covering);
+    let topped: ReturnType<typeof indexFile> | undefined;
+
+    // The sweep has reset the session (its row is at offset 0 with the inode it measured) and is
+    // reading; rsync then swaps in a shorter copy at a new inode, and a top-up runs before the
+    // sweep's first batch commits.
+    const sweepResult = indexFile(db, corpus.file(path), {
+      beforeCommit: () => {
+        if (topped) return;
+        swap([userLine('short', { timestamp: ts(15) })]);
+        topped = indexFile(db, corpus.file(path), { deadline: Date.now() + 60_000 });
+      },
+    });
+
+    expect(topped).toMatchObject({ status: 'unchanged', complete: false, messagesAdded: 0 });
+    expect(sweepResult).toMatchObject({ status: 'indexed', reset: true });
+    expect(prose()).toEqual(['one', 'two', 'three', 'four', 'five']);
+    // The next sweep measures the smaller file as a replacement and defers it.
+    expect(indexFile(db, corpus.file(path)).status).toBe('deferred');
+    expect(prose()).toEqual(['one', 'two', 'three', 'four', 'five']);
+  });
+
+  it('a top-up does not fail when another writer holds the lock while it drops a restored deferral', () => {
+    const before = statSync(path);
+    const bytes = text(original());
+    truncateSync(path, 0);
+    corpus.append(path, [userLine('short', { timestamp: ts(15) })]);
+    expect(indexFile(db, corpus.file(path)).status).toBe('deferred');
+    writeFileSync(path, bytes);
+    utimesSync(path, before.atimeMs / 1000, before.mtimeMs / 1000);
+
+    const other = openDatabase(join(corpus.dataDir, 'history.db'));
+    try {
+      other.exec('BEGIN IMMEDIATE');
+      expect(() => topUp(db, 50)).not.toThrow();
+      other.exec('ROLLBACK');
+    } finally {
+      other.close();
+    }
+    expect(deferrals()).toHaveLength(1);
+    topUp(db, 1000);
+    expect(deferrals()).toHaveLength(0);
   });
 
   it('rebuild keeps the stored copy over a deferred replaced file, which stays deferred', async () => {
