@@ -204,6 +204,44 @@ describe('a stored transcript replaced by one with less', () => {
     expect(state()).toEqual({ end: Date.parse(ts(55)), n: 7 });
   });
 
+  it('does not reset when the file changes in place after it was measured as covering', () => {
+    const replacement = join(corpus.root, 'replacement.jsonl');
+    writeFileSync(replacement, text([...original(), userLine('five', { timestamp: ts(50) })]));
+    renameSync(replacement, path);
+    const real = neverShrink.storedCoverage;
+    vi.spyOn(neverShrink, 'storedCoverage').mockImplementationOnce((d, sid, schema) => {
+      // rsync --inplace truncates the file (same inode) after the measurement.
+      truncateSync(path, 10);
+      return real(d, sid, schema);
+    });
+
+    expect(indexFile(db, corpus.file(path)).status).toBe('raced');
+    expect(state()).toEqual(full);
+    expect(prose()).toEqual(['one', 'two', 'three', 'four']);
+  });
+
+  it('drops a replaced deferral once the original file is back as the row recorded it', () => {
+    const row = fileRow() as { mtime: number };
+    const before = statSync(path);
+    const bytes = text(original());
+    truncateSync(path, 0);
+    corpus.append(path, [userLine('short', { timestamp: ts(15) })]);
+    expect(indexFile(db, corpus.file(path)).status).toBe('deferred');
+
+    // The original comes back in place, with the mtime the row has (rsync -a keeps it).
+    writeFileSync(path, bytes);
+    utimesSync(path, before.atimeMs / 1000, before.mtimeMs / 1000);
+    expect(corpus.file(path).mtimeMs).toBe(row.mtime);
+    expect(sweep(db)).toMatchObject({ changed: 0 });
+    expect(deferrals()).toHaveLength(0);
+
+    corpus.append(path, [userLine('five', { timestamp: ts(50) })]);
+    const measure = vi.spyOn(neverShrink, 'measureFile');
+    expect(topUp(db, 60_000)).toMatchObject({ indexed: 1, behind: 0 });
+    expect(measure).not.toHaveBeenCalled();
+    expect(prose()).toEqual(['one', 'two', 'three', 'four', 'five']);
+  });
+
   it('rebuild keeps the stored copy over a deferred replaced file, which stays deferred', async () => {
     truncateSync(path, 0);
     corpus.append(path, [userLine('short', { timestamp: ts(15) })]);

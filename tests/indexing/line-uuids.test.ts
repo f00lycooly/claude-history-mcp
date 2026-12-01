@@ -1,4 +1,4 @@
-import { rmSync, utimesSync } from 'fs';
+import { renameSync, rmSync, utimesSync } from 'fs';
 import { join } from 'path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { DB } from '../../src/db/database.js';
@@ -221,6 +221,30 @@ describe('one Claude line, one row: the same session file under two project path
     expect(stats.indexed).toBe(2);
     expect(view(db)).toEqual(full());
     expect(sweep(db).changed).toBe(0);
+  });
+
+  it('reads a deferred twin again when the other copy resets the session, so its own lines come back', () => {
+    const only = [keyed(userLine('only the bulk copy mentions zanzibar', { sessionId: 's1', timestamp: at(20) }), 700),
+      keyed(userLine('and zanzibar again', { sessionId: 's1', timestamp: at(21) }), 701)];
+    const home = corpus.write(corpus.sessionPath(HOME, 's1'), lines);
+    const bulk = corpus.write(corpus.sessionPath(BULK, 's1'), [...lines, ...only]);
+    const db = corpus.open();
+    sweep(db);
+    expect(fts(db, 'zanzibar')).toBe(2);
+    // The bulk copy is replaced (a new inode) by one holding only its own lines: less than the
+    // session, so deferred.
+    renameSync(corpus.write(join(corpus.root, 'bulk.tmp'), only), bulk);
+    expect(sweep(db)).toMatchObject({ deferred: 1, reset: 0 });
+    // The home copy is replaced by one that covers the session: it starts over from both files.
+    const later = [800, 801, 802].map((n, i) => keyed(userLine(`later prompt ${i}`, { sessionId: 's1', timestamp: at(30 + i) }), n));
+    rmSync(home);
+    corpus.write(home, [system(0), ...lines, ...later]);
+
+    expect(sweep(db).reset).toBe(1);
+    sweep(db);
+
+    expect(fts(db, 'zanzibar')).toBe(2);
+    expect(db.prepare("SELECT count(*) FROM meta WHERE key LIKE 'deferred:%'").pluck().get()).toBe(0);
   });
 
   it('defers a copy rewritten shorter, keeping the session as both files had it', () => {

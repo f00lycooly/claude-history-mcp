@@ -10,7 +10,7 @@ import { replaceSessionKnowledge } from "../knowledge/knowledge-store.js";
 import { loadParsedSession } from "../knowledge/parsed-session.js";
 import { saveSummary, summarizeSession } from "../knowledge/session-summarizer.js";
 import { listSubagentFiles, listTranscripts } from "../parsers/transcript-files.js";
-import { hasChanged, indexFile, isDeferred, noDuplicates } from "./indexer.js";
+import { dropRestoredDeferrals, hasChanged, indexFile, isDeferred, noDuplicates } from "./indexer.js";
 import { indexingOrder } from "./line-keys.js";
 /** Run FTS5 'optimize' once this many messages have been added since the last one. */
 const OPTIMIZE_AFTER_MESSAGES = 50_000;
@@ -137,6 +137,7 @@ export function sweep(db, options = {}) {
         throw new SweepBusyError(holder);
     try {
         const { all, changed, files } = changedTranscripts(db);
+        dropRestoredDeferrals(db, files);
         const stats = {
             transcripts: all, changed: changed.length, indexed: 0, reset: 0, raced: 0, vanished: 0, deferred: 0, messagesAdded: 0,
             bytesRead: 0, summarized: 0, optimized: false, vacuumed: false, sessions: 0, messages: 0, databaseBytes: 0, ms: 0,
@@ -227,7 +228,9 @@ export function topUp(db, budgetMs = CONFIG.topUpBudgetMs) {
     const started = Date.now();
     const known = knownFiles(db);
     const changed = [];
-    for (const file of listTranscripts({ includeSubagentsOf: () => false })) {
+    const listed = listTranscripts({ includeSubagentsOf: () => false });
+    dropRestoredDeferrals(db, listed);
+    for (const file of listed) {
         if (!hasChanged(file, known.get(file.path)) || isDeferred(db, file))
             continue;
         changed.push(file);

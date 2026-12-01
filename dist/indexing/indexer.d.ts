@@ -37,7 +37,11 @@
  * is stored, checked again inside the commit, and only in a sweep. Otherwise it is deferred
  * (record `deferred:<path>` with `replaced: true`); its files row and the session's rows stay
  * untouched. The record also marks the file as replaced from then on, so once it changes it is
- * measured again from zero rather than appended to from the stale offset.
+ * measured again from zero rather than appended to from the stale offset. A sweep or top-up
+ * drops the record when the original is back as its files row recorded it
+ * (dropRestoredDeferrals). The reset commit also checks that the open file still has the size,
+ * mtime and inode it was measured with, and drops the deferrals of the session's other files,
+ * since they are read again from their start.
  */
 import { type DB } from "../db/database.js";
 import type { TranscriptFile } from "../parsers/transcript-files.js";
@@ -153,6 +157,13 @@ export declare function hasChanged(file: TranscriptFile, row: {
     mtime: number;
     ino: number;
 } | undefined): boolean;
+/**
+ * Drops the replaced deferral of each listed file that is back as its files row recorded it
+ * (same size, mtime and inode, same first bytes): the original came back in place, so later
+ * appends to it are read from the stored offset rather than measured as a replacement. One query
+ * when there are no deferral records; a file is opened only when it matches its row.
+ */
+export declare function dropRestoredDeferrals(db: DB, files: TranscriptFile[]): void;
 /**
  * True when the file was found to hold less than the session it would replace, has not changed
  * since, and the reason still holds. A replaced file (one with a files row) stays deferred until it

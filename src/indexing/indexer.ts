@@ -37,10 +37,14 @@
  * is stored, checked again inside the commit, and only in a sweep. Otherwise it is deferred
  * (record `deferred:<path>` with `replaced: true`); its files row and the session's rows stay
  * untouched. The record also marks the file as replaced from then on, so once it changes it is
- * measured again from zero rather than appended to from the stale offset.
+ * measured again from zero rather than appended to from the stale offset. A sweep or top-up
+ * drops the record when the original is back as its files row recorded it
+ * (dropRestoredDeferrals). The reset commit also checks that the open file still has the size,
+ * mtime and inode it was measured with, and drops the deferrals of the session's other files,
+ * since they are read again from their start.
  */
 
-import { closeSync, existsSync, openSync, readFileSync, readSync } from "fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "fs";
 import { createHash } from "crypto";
 import { CONFIG } from "../config.js";
 import { getMeta, setMeta, type DB } from "../db/database.js";
@@ -497,7 +501,15 @@ function isArchived(s: Statements, sid: number, legacy: number): boolean {
   return legacy !== 0 || s.fileless.get({ sid }) === 1;
 }
 
-const deferredKey = (file: TranscriptFile): string => `deferred:${file.path}`;
+const deferredKeyOf = (path: string): string => `deferred:${path}`;
+const deferredKey = (file: TranscriptFile): string => deferredKeyOf(file.path);
+
+/** True when the open file no longer has the size, mtime or inode it was listed with. */
+function fileMoved(fd: number, file: TranscriptFile): boolean {
+  const st = fstatSync(fd);
+  // Listings floor mtimeMs (formats/fs-util.ts).
+  return st.size !== file.size || Math.floor(st.mtimeMs) !== file.mtimeMs || st.ino !== file.ino;
+}
 
 /**
  * A deferral record: the file's size, mtime and inode when it was found to hold less than the
@@ -523,6 +535,41 @@ const describesFile = (d: Deferral, file: TranscriptFile): boolean =>
 function writeDeferral(db: DB, file: TranscriptFile, replaced: boolean): void {
   const d: Deferral = { size: file.size, mtime: file.mtimeMs, ino: file.ino, ...(replaced ? { replaced: true } : {}) };
   setMeta(db, deferredKey(file), JSON.stringify(d));
+}
+
+/**
+ * Drops the replaced deferral of each listed file that is back as its files row recorded it
+ * (same size, mtime and inode, same first bytes): the original came back in place, so later
+ * appends to it are read from the stored offset rather than measured as a replacement. One query
+ * when there are no deferral records; a file is opened only when it matches its row.
+ */
+export function dropRestoredDeferrals(db: DB, files: TranscriptFile[]): void {
+  const records = db.prepare("SELECT key, value FROM meta WHERE key LIKE 'deferred:%'").all() as Array<{ key: string; value: string }>;
+  if (records.length === 0) return;
+  const byPath = new Map(files.map((f) => [f.path, f]));
+  const s = statements(db);
+  for (const { key, value } of records) {
+    const file = byPath.get(key.slice(deferredKeyOf("").length));
+    if (!file) continue;
+    try {
+      if ((JSON.parse(value) as Deferral | null)?.replaced !== true) continue;
+    } catch {
+      continue;
+    }
+    const row = s.file.get(file.path) as FileRow | undefined;
+    if (!row || hasChanged(file, row)) continue;
+    let fd: number;
+    try {
+      fd = openSync(file.path, "r");
+    } catch {
+      continue;
+    }
+    try {
+      if (headMatches(fd, row.head)) s.deleteDeferral.run(key);
+    } finally {
+      closeSync(fd);
+    }
+  }
 }
 
 /**
@@ -601,8 +648,10 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
     // it covers what is stored. A file with less (say a client's truncated or colliding copy pushed
     // over it) is deferred: its files row and the session's rows stay, and it is measured again
     // only once it changes, always from zero, since the stale offset no longer says what was read.
+    // A row at offset 0 (nothing read yet, as a reset of another file of the session leaves it)
+    // has nothing to replace, whatever inode it last saw: the file is simply read from its start.
     const deferral = row !== undefined ? readDeferral(db, file) : undefined;
-    const replaced = row !== undefined && (deferral?.replaced === true ||
+    const replaced = row !== undefined && row.offset > 0 && (deferral?.replaced === true ||
       row.ino !== file.ino || file.size < row.offset || !headMatches(fd, row.head));
     // An archived session (imported from the old index, or carried by a rebuild) whose transcript
     // reappears: the file takes it over only when it covers what is stored, then the session starts
@@ -635,7 +684,11 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
         if (released && liveClaimer(s, file)) return false;
         // Another indexer may have added to the session (from a twin file) since it was measured.
         if (measured && !covers(storedCoverage(db, session.sid), measured)) return false;
+        // The file changed on disk since it was measured (rsync --inplace truncating it, say).
+        if (measured && fileMoved(fd, file)) return false;
         s.deleteDeferral.run(deferredKey(file));
+        // The other files are read again from their start, so a deferral of theirs no longer holds.
+        for (const p of otherPaths(s, file)) s.deleteDeferral.run(deferredKeyOf(p));
         s.deleteMessages.run(session.sid);
         s.resetSession.run(session.sid);
         // Its lines go with its messages, and every other file of the session is read again.
@@ -767,7 +820,8 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
       try {
         committed = db.transaction(() => {
           const current = s.file.get(file.path) as FileRow | undefined;
-          if ((current?.offset ?? 0) !== start || (current && current.ino !== file.ino)) return false;
+          // (A row at offset 0 has read nothing, so the inode it last saw says nothing.)
+          if ((current?.offset ?? 0) !== start || (current && current.offset > 0 && current.ino !== file.ino)) return false;
           // Another file claimed the session since this one was checked.
           if (!current && format.firstFileWins && liveClaimer(s, file)) return false;
           // Another file of this session (or a reset) moved its stream since this view was read.
