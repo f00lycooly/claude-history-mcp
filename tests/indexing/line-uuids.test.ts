@@ -210,15 +210,30 @@ describe('one Claude line, one row: the same session file under two project path
     corpus.write(corpus.sessionPath(BULK, 's1'), lines);
     const db = corpus.open();
     sweep(db);
-    // The home copy is rewritten shorter: the session starts over from both files.
+    // The home copy is rewritten with other first bytes but no less: the session starts over from both files.
     rmSync(home);
-    corpus.write(home, lines.slice(0, 5));
+    corpus.write(home, [system(0), ...lines]);
 
     const stats = sweep(db);
 
     // The twin did not change, but the same sweep reads it again from its start.
     expect(stats.reset).toBe(1);
     expect(stats.indexed).toBe(2);
+    expect(view(db)).toEqual(full());
+    expect(sweep(db).changed).toBe(0);
+  });
+
+  it('defers a copy rewritten shorter, keeping the session as both files had it', () => {
+    const home = corpus.write(corpus.sessionPath(HOME, 's1'), lines);
+    corpus.write(corpus.sessionPath(BULK, 's1'), lines);
+    const db = corpus.open();
+    sweep(db);
+    rmSync(home);
+    corpus.write(home, lines.slice(0, 5));
+
+    const stats = sweep(db);
+
+    expect(stats).toMatchObject({ reset: 0, deferred: 1 });
     expect(view(db)).toEqual(full());
     expect(sweep(db).changed).toBe(0);
   });
@@ -718,12 +733,15 @@ describe('one Claude line, one row: a version 2 database upgraded without a rebu
     const db = corpus.open();
     sweep(db);
     db.prepare("INSERT INTO line_uuid_cutoffs(session_sid, ts) SELECT sid, end_time FROM sessions").run();
+    // Replaced by a later stream that covers the session, so the session starts over from it.
+    const fresh = stream('s1', 100, 30, 'lisbon');
     rmSync(home);
-    corpus.write(home, lines.slice(0, 3));
+    corpus.write(home, fresh);
 
-    sweep(db);
+    expect(sweep(db).reset).toBe(1);
 
     expect(db.prepare('SELECT count(*) FROM line_uuid_cutoffs').pluck().get()).toBe(0);
-    expect(db.prepare('SELECT count(*) FROM line_uuids').pluck().get()).toBe(3);
+    // Every line of the new stream but its system line, which is not a message.
+    expect(db.prepare('SELECT count(*) FROM line_uuids').pluck().get()).toBe(fresh.length - 1);
   });
 });

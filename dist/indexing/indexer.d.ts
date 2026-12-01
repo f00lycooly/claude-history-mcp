@@ -3,7 +3,8 @@
  *
  * Transcripts are append-only while a session runs, so a file that has only grown is
  * read from the stored offset, up to its last complete line. A file that shrank or was
- * replaced is indexed again from zero. Each batch of lines is written in one short
+ * replaced is indexed again from zero, but only when it covers the session (see below).
+ * Each batch of lines is written in one short
  * IMMEDIATE transaction that first re-checks the stored offset: if another process
  * indexed those bytes in the meantime, the batch is dropped, so racing indexers never
  * insert the same lines twice.
@@ -29,6 +30,14 @@
  * reported as behind. A claim is checked again inside the commit. A takeover reads the whole
  * file, so it runs only without a deadline (a sweep); under a deadline (a top-up before a
  * search) such a file is left as it is and reported as not complete.
+ *
+ * A stored file that is replaced (another inode, shorter than its stored offset, or other first
+ * bytes: in the central deployment, a client's truncated, rewritten or colliding copy that
+ * `rsync --inplace` pushed over it) resets the session the same way: only when it covers what
+ * is stored, checked again inside the commit, and only in a sweep. Otherwise it is deferred
+ * (record `deferred:<path>` with `replaced: true`); its files row and the session's rows stay
+ * untouched. The record also marks the file as replaced from then on, so once it changes it is
+ * measured again from zero rather than appended to from the stale offset.
  */
 import { type DB } from "../db/database.js";
 import type { TranscriptFile } from "../parsers/transcript-files.js";
@@ -146,8 +155,10 @@ export declare function hasChanged(file: TranscriptFile, row: {
 } | undefined): boolean;
 /**
  * True when the file was found to hold less than the session it would replace, has not changed
- * since, and the reason still holds: the file has no files row and its session is still archived
- * or its claim is still released. Another file taking the session over makes the record stale.
+ * since, and the reason still holds. A replaced file (one with a files row) stays deferred until it
+ * changes or a reset drops the record. A file with no files row stays deferred while its session
+ * is still archived or its claim is still released; another file taking the session over makes
+ * the record stale.
  */
 export declare function isDeferred(db: DB, file: TranscriptFile): boolean;
 export declare function indexFile(db: DB, file: TranscriptFile, options?: IndexFileOptions): IndexFileResult;

@@ -1,10 +1,10 @@
 /**
  * Build a fresh database from the transcripts beside the live one, carry over every
  * session the transcripts no longer have (the archive, with legacy = 2, or 1 when imported
- * from the old index), then swap it in. An archived copy is
- * also kept when the fresh index has less of a session (fewer rows, or an earlier end) and a
- * transcript file of it was not read by the fresh sweep: the fresh copy is dropped and the old one carried with
- * legacy = 2, so it is never shrunk.
+ * from the old index), then swap it in. An archived copy is also kept when the fresh index
+ * has less of a session (fewer rows, or an earlier end) and a transcript file of it was not
+ * read by the fresh sweep, or was deferred by the old one as replaced by a file with less:
+ * the fresh copy is dropped and the old one carried with legacy = 2, so it is never shrunk.
  *
  * The swap uses SQLite's online backup into the live file rather than a rename: servers
  * keep the live file open, and renaming a WAL database under open connections can pair

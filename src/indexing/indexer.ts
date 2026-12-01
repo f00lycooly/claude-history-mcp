@@ -3,7 +3,8 @@
  *
  * Transcripts are append-only while a session runs, so a file that has only grown is
  * read from the stored offset, up to its last complete line. A file that shrank or was
- * replaced is indexed again from zero. Each batch of lines is written in one short
+ * replaced is indexed again from zero, but only when it covers the session (see below).
+ * Each batch of lines is written in one short
  * IMMEDIATE transaction that first re-checks the stored offset: if another process
  * indexed those bytes in the meantime, the batch is dropped, so racing indexers never
  * insert the same lines twice.
@@ -29,6 +30,14 @@
  * reported as behind. A claim is checked again inside the commit. A takeover reads the whole
  * file, so it runs only without a deadline (a sweep); under a deadline (a top-up before a
  * search) such a file is left as it is and reported as not complete.
+ *
+ * A stored file that is replaced (another inode, shorter than its stored offset, or other first
+ * bytes: in the central deployment, a client's truncated, rewritten or colliding copy that
+ * `rsync --inplace` pushed over it) resets the session the same way: only when it covers what
+ * is stored, checked again inside the commit, and only in a sweep. Otherwise it is deferred
+ * (record `deferred:<path>` with `replaced: true`); its files row and the session's rows stay
+ * untouched. The record also marks the file as replaced from then on, so once it changes it is
+ * measured again from zero rather than appended to from the stale offset.
  */
 
 import { closeSync, existsSync, openSync, readFileSync, readSync } from "fs";
@@ -41,7 +50,7 @@ import { formatOf } from "../formats/registry.js";
 import type { TranscriptFile } from "../parsers/transcript-files.js";
 import { claudeProjectDir, UNKNOWN_PROJECT } from "../utils/path-encoder.js";
 import { lineKey } from "./line-keys.js";
-import { covers, measureFile, storedCoverage } from "./never-shrink.js";
+import { covers, measureFile, storedCoverage, type Coverage } from "./never-shrink.js";
 import { readLines } from "./line-reader.js";
 import { parseLine } from "./line-parse.js";
 
@@ -440,6 +449,7 @@ function prepare(db: DB) {
          pending_tools = excluded.pending_tools, indexed_at = excluded.indexed_at`
     ),
     touchFile: db.prepare("UPDATE files SET size = ?, mtime = ? WHERE path = ?"),
+    deleteDeferral: db.prepare("DELETE FROM meta WHERE key = ?"),
     deleteMessages: db.prepare("DELETE FROM messages WHERE session_sid = ?"),
     resetSession: db.prepare(
       `UPDATE sessions SET start_time = NULL, end_time = NULL, message_count = 0, first_prompt = NULL, legacy = 0,
@@ -490,22 +500,45 @@ function isArchived(s: Statements, sid: number, legacy: number): boolean {
 const deferredKey = (file: TranscriptFile): string => `deferred:${file.path}`;
 
 /**
+ * A deferral record: the file's size, mtime and inode when it was found to hold less than the
+ * session. `replaced` marks a stored file (one with a files row) replaced by one with less;
+ * without it, the record is for a takeover by a file that had no files row.
+ */
+interface Deferral { size?: number; mtime?: number; ino?: number; replaced?: boolean }
+
+function readDeferral(db: DB, file: TranscriptFile): Deferral | undefined {
+  const raw = getMeta(db, deferredKey(file));
+  if (raw === undefined) return undefined;
+  try {
+    const d = JSON.parse(raw) as Deferral | null;
+    return d !== null && typeof d === "object" ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const describesFile = (d: Deferral, file: TranscriptFile): boolean =>
+  d.size === file.size && d.mtime === file.mtimeMs && d.ino === file.ino;
+
+function writeDeferral(db: DB, file: TranscriptFile, replaced: boolean): void {
+  const d: Deferral = { size: file.size, mtime: file.mtimeMs, ino: file.ino, ...(replaced ? { replaced: true } : {}) };
+  setMeta(db, deferredKey(file), JSON.stringify(d));
+}
+
+/**
  * True when the file was found to hold less than the session it would replace, has not changed
- * since, and the reason still holds: the file has no files row and its session is still archived
- * or its claim is still released. Another file taking the session over makes the record stale.
+ * since, and the reason still holds. A replaced file (one with a files row) stays deferred until it
+ * changes or a reset drops the record. A file with no files row stays deferred while its session
+ * is still archived or its claim is still released; another file taking the session over makes
+ * the record stale.
  */
 export function isDeferred(db: DB, file: TranscriptFile): boolean {
-  const raw = getMeta(db, deferredKey(file));
-  if (raw === undefined) return false;
-  try {
-    const d = JSON.parse(raw) as { size?: number; mtime?: number; ino?: number };
-    if (d.size !== file.size || d.mtime !== file.mtimeMs || d.ino !== file.ino) return false;
-  } catch {
-    return false;
-  }
+  const d = readDeferral(db, file);
+  if (!d || !describesFile(d, file)) return false;
   // The claim check touches the disk only for a file that has a deferral record.
   const s = statements(db);
-  if (s.file.get(file.path)) return false;
+  const row = s.file.get(file.path) as FileRow | undefined;
+  if (row) return d.replaced === true && hasChanged(file, row);
   const session = s.session.get(file.sessionId) as SessionInfo | undefined;
   if (!session) return false;
   if (isArchived(s, session.sid, session.legacy)) return true;
@@ -563,22 +596,31 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
     let row = s.file.get(file.path) as FileRow | undefined;
     const keyed = format.uuidLines === true;
 
-    const replaced = row !== undefined &&
-      (row.ino !== file.ino || file.size < row.offset || !headMatches(fd, row.head));
+    // A stored file that is replaced (another inode, shorter than what was read, other first
+    // bytes), or that was deferred as replaced before: the session starts over from it only when
+    // it covers what is stored. A file with less (say a client's truncated or colliding copy pushed
+    // over it) is deferred: its files row and the session's rows stay, and it is measured again
+    // only once it changes, always from zero, since the stale offset no longer says what was read.
+    const deferral = row !== undefined ? readDeferral(db, file) : undefined;
+    const replaced = row !== undefined && (deferral?.replaced === true ||
+      row.ino !== file.ino || file.size < row.offset || !headMatches(fd, row.head));
     // An archived session (imported from the old index, or carried by a rebuild) whose transcript
     // reappears: the file takes it over only when it covers what is stored, then the session starts
     // over from the file. A file that holds less is deferred and the stored rows stay; an
     // unchanged deferred file is not measured again.
     // A feed or rollout file whose session was claimed by a file that is gone takes over the same way.
-    // A takeover reads the whole file, so under a deadline (a top-up) it is left for a sweep.
+    // A reset or takeover reads the whole file, so under a deadline (a top-up) it is left for a sweep.
     const archived = row === undefined && isArchived(s, session.sid, session.legacy);
     const released = row === undefined && format.firstFileWins === true && claimReleased(s, file);
     const takeover = archived || released;
-    if (takeover) {
-      if (isDeferred(db, file)) return { ...result, status: "deferred" };
+    let measured: Coverage | undefined;
+    if (takeover || replaced) {
+      const stillDeferred = replaced ? deferral?.replaced === true && describesFile(deferral, file) : isDeferred(db, file);
+      if (stillDeferred) return { ...result, status: "deferred" };
       if (options.deadline !== undefined) return { ...result, complete: false };
-      if (!covers(storedCoverage(db, session.sid), measureFile(fd, file))) {
-        setMeta(db, deferredKey(file), JSON.stringify({ size: file.size, mtime: file.mtimeMs, ino: file.ino }));
+      measured = measureFile(fd, file);
+      if (!covers(storedCoverage(db, session.sid), measured)) {
+        writeDeferral(db, file, replaced);
         return { ...result, status: "deferred" };
       }
     }
@@ -591,7 +633,9 @@ export function indexFile(db: DB, file: TranscriptFile, options: IndexFileOption
         if (archived && !isArchived(s, session.sid, s.legacy.get(session.sid) as number)) return false;
         // Another file of the session became live since the claim was found released.
         if (released && liveClaimer(s, file)) return false;
-        db.prepare("DELETE FROM meta WHERE key = ?").run(deferredKey(file));
+        // Another indexer may have added to the session (from a twin file) since it was measured.
+        if (measured && !covers(storedCoverage(db, session.sid), measured)) return false;
+        s.deleteDeferral.run(deferredKey(file));
         s.deleteMessages.run(session.sid);
         s.resetSession.run(session.sid);
         // Its lines go with its messages, and every other file of the session is read again.

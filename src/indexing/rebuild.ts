@@ -1,10 +1,10 @@
 /**
  * Build a fresh database from the transcripts beside the live one, carry over every
  * session the transcripts no longer have (the archive, with legacy = 2, or 1 when imported
- * from the old index), then swap it in. An archived copy is
- * also kept when the fresh index has less of a session (fewer rows, or an earlier end) and a
- * transcript file of it was not read by the fresh sweep: the fresh copy is dropped and the old one carried with
- * legacy = 2, so it is never shrunk.
+ * from the old index), then swap it in. An archived copy is also kept when the fresh index
+ * has less of a session (fewer rows, or an earlier end) and a transcript file of it was not
+ * read by the fresh sweep, or was deferred by the old one as replaced by a file with less:
+ * the fresh copy is dropped and the old one carried with legacy = 2, so it is never shrunk.
  *
  * The swap uses SQLite's online backup into the live file rather than a rename: servers
  * keep the live file open, and renaming a WAL database under open connections can pair
@@ -42,11 +42,27 @@ const SESSION_COLUMNS =
  * has a files row under the fresh session): its smaller count is a real result, since a rebuild
  * is how duplicated rows from an older index go away. A file that is on disk but was skipped
  * (a first-file-wins twin that lost the claim) was not read, so it does not count. False when
- * the old session had no files rows (an archived copy): then covers decides.
+ * the old session had no files rows (an archived copy): then covers decides. A file the old
+ * database deferred as replaced (it now holds less than what was read from it) does not count
+ * either: reading it again says nothing about what the session held.
  */
-function allRead(oldPaths: string[], freshPaths: string[]): boolean {
+function allRead(oldPaths: string[], freshPaths: string[], replacedPaths: Set<string>): boolean {
   const read = new Set(freshPaths);
-  return oldPaths.length > 0 && oldPaths.every((p) => read.has(p));
+  return oldPaths.length > 0 && oldPaths.every((p) => read.has(p) && !replacedPaths.has(p));
+}
+
+/** Paths the old database deferred as replaced by a file with less (indexer.ts, deferral records). */
+function replacedDeferrals(fresh: DB): Set<string> {
+  const rows = fresh.prepare("SELECT key, value FROM old.meta WHERE key LIKE 'deferred:%'").all() as Array<{ key: string; value: string }>;
+  const paths = new Set<string>();
+  for (const { key, value } of rows) {
+    try {
+      if ((JSON.parse(value) as { replaced?: unknown } | null)?.replaced === true) paths.add(key.slice("deferred:".length));
+    } catch {
+      // A record that does not parse defers nothing.
+    }
+  }
+  return paths;
 }
 
 function carryArchive(
@@ -107,9 +123,11 @@ function carryArchive(
     const oldFiles = fresh.prepare("SELECT path FROM old.files WHERE session_sid = ?").pluck();
     const freshFiles = fresh.prepare("SELECT path FROM main.files WHERE session_sid = ?").pluck();
     let replaced = 0;
+    const replacedPaths = replacedDeferrals(fresh);
     for (const { oldSid, freshSid } of both) {
       const old = storedCoverage(fresh, oldSid, "old");
-      if (covers(old, storedCoverage(fresh, freshSid)) || allRead(oldFiles.all(oldSid) as string[], freshFiles.all(freshSid) as string[])) continue;
+      if (covers(old, storedCoverage(fresh, freshSid))) continue;
+      if (allRead(oldFiles.all(oldSid) as string[], freshFiles.all(freshSid) as string[], replacedPaths)) continue;
       fresh.transaction(() => {
         // Lines owned only by the dropped fresh copy are not handed to another session (a known limit,
         // seen only when a fork copied lines that this session alone had read).

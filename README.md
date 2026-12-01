@@ -87,7 +87,7 @@ their own sessions, with ids like `agent-<id>@<parent session id>`.
 
 **Incremental.** Transcripts are append-only, so the sweep reads only the bytes added since
 the last run, up to the last complete line. A file that shrank or was replaced is read
-again from the start. Two indexers working on one file at once cannot insert anything
+again from the start, but only when it covers what the session holds (see below). Two indexers working on one file at once cannot insert anything
 twice: each batch re-checks the stored offset inside its write transaction.
 
 **Each Claude line once.** Claude Code copies a session's history into the file of a session
@@ -111,12 +111,16 @@ no index in memory, so each copy uses tens of MB rather than GBs.
 **History outlives transcripts.** Claude Code deletes transcripts after about 30 days.
 The database never drops a session because its file has gone, so it becomes the long-term
 archive; `read_session` opens those sessions too.
-A session never shrinks because a newly found file has less in it: an archived session (imported
+A session never shrinks because a file has less in it: an archived session (imported
 from the old index, or kept by a rebuild after its transcript went), or one whose transcript file
 is gone, is replaced only by a file that reaches its end time and holds at least as many messages.
-That check reads the whole file, so it runs in a sweep, not in the top-up before a search. Other
-files are deferred and counted in the sweep output. `rebuild` keeps the archived copy of a session
-when the fresh index did not read every file the old copy had and the fresh copy does not cover it.
+The same holds for a stored transcript that is truncated, rewritten or swapped for another file
+(say a client's shorter copy pushed over it with `rsync --inplace`): the session starts over from
+it only when it covers what is stored. That check reads the whole file, so it runs in a sweep, not
+in the top-up before a search. Other files are deferred, counted in the sweep output and not
+reported as behind; a deferred file is measured again once it changes. `rebuild` keeps the
+archived copy of a session when the fresh index did not read every file the old copy had (a file
+deferred as replaced counts as not read) and the fresh copy does not cover it.
 
 ## Commands
 

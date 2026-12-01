@@ -62,20 +62,32 @@ describe('incremental indexing by byte offset', () => {
     expect(rows('s2').map((r) => r.prose)).toEqual(['complete line', 'the unfinished line about raft']);
   });
 
-  it('re-reads a truncated file from zero without leaving stale matches', () => {
+  it('re-reads a truncated file from zero without leaving stale matches, once it covers the session', () => {
     // Arrange
     const path = corpus.write(corpus.sessionPath('-work-app', 's3'), [userLine('zebra crossings'), userLine('traffic lights')]);
     indexFile(corpus.open(), corpus.file(path));
     truncateSync(path, 0);
-    corpus.append(path, [userLine('pelican')]);
+    corpus.append(path, [userLine('pelican'), userLine('heron')]);
 
     // Act
     const result = indexFile(corpus.open(), corpus.file(path));
 
     // Assert
     expect(result.reset).toBe(true);
-    expect(rows('s3').map((r) => r.prose)).toEqual(['pelican']);
+    expect(rows('s3').map((r) => r.prose)).toEqual(['pelican', 'heron']);
     expect(ftsCount('zebra')).toBe(0);
+  });
+
+  it('keeps the stored rows of a file truncated to less (never-shrink-replaced.test.ts has the rest)', () => {
+    const path = corpus.write(corpus.sessionPath('-work-app', 's3b'), [userLine('zebra crossings'), userLine('traffic lights')]);
+    indexFile(corpus.open(), corpus.file(path));
+    truncateSync(path, 0);
+    corpus.append(path, [userLine('pelican')]);
+
+    const result = indexFile(corpus.open(), corpus.file(path));
+
+    expect(result).toMatchObject({ status: 'deferred', reset: false });
+    expect(rows('s3b').map((r) => r.prose)).toEqual(['zebra crossings', 'traffic lights']);
   });
 
   it('re-reads a file replaced by a different one of greater size', () => {
